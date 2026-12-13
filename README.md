@@ -1,0 +1,86 @@
+# Ledger
+
+A phone-first, manual-entry expense tracker. You log every debit and credit yourself, so you see your spending as it happens, not after a bank SMS parser gets around to it.
+
+**No server, no cost.** The app is a static web app. Your data lives on your device and syncs to a **private GitHub repository** as plain JSON files, which you own and can read, diff and back up.
+
+```
+Phone / laptop browser
+  └─ Ledger web app (GitHub Pages)  ── on-device storage (IndexedDB): instant, works offline
+        │  GitHub REST API, your fine-grained token
+        ▼
+  Private repo "ledger-data"
+    ├─ categories.json
+    ├─ settings.json
+    └─ transactions/2026-12.json   ← one file per month, one transaction per line
+```
+
+## Develop
+
+```powershell
+npm install
+npm run dev        # http://localhost:5173 (also on your LAN IP)
+npm test           # sync engine tests (two simulated devices against a fake GitHub)
+npm run build      # production build in dist/
+```
+
+## Deploy (free, GitHub Pages)
+
+1. Push this code to a GitHub repository (it has no secrets, so it can be public).
+2. In that repo: **Settings → Pages → Source: GitHub Actions**.
+3. Every push to `main` deploys via `.github/workflows/deploy.yml` to `https://<you>.github.io/<repo>/`.
+4. Open that URL on your phone and use **Add to Home Screen**.
+
+GitHub Pages for a *private* code repo needs a paid plan. If you want the code private too, Cloudflare Pages or Netlify host it free (build command `npm run build`, output `dist`).
+
+## Turn on sync (once per device)
+
+1. Create a **private** repository, e.g. `ledger-data`. It can be empty.
+2. Create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new):
+   - Repository access: **Only select repositories** → `ledger-data`
+   - Permissions → Repository → **Contents: Read and write**
+   - An expiry date (e.g. 1 year)
+3. In the app: **Settings → Sync & back up to GitHub**, enter `yourname/ledger-data` and the token.
+
+The app refuses public repositories. The token is stored only on that device; revoke it on GitHub anytime.
+
+## How sync works
+
+- Every change saves on the device first, so the app is instant and works with no signal.
+- Sync runs shortly after each change, when the app opens or regains focus, when the network comes back, and every 2 minutes while open.
+- A round: read the branch head; download only files that changed; merge per record (**the newer edit wins**); write all changed files as **one commit**, and move the branch only if nobody else moved it meanwhile (otherwise retry). An idle check costs one API request.
+- Deletions are kept as small tombstones for 180 days so they reach every device.
+- A repo file that isn't valid JSON is left untouched and reported in the app.
+
+See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/sync.ts](src/data/sync.ts) for the engine.
+
+## Transaction model
+
+| Field | Notes |
+|---|---|
+| `id` | Random UUID |
+| `name` | What it was: "Swiggy dinner", "December salary" |
+| `amount` | Integer minor units (paise), always positive |
+| `type` | `debit` (money out) or `credit` (money in) |
+| `categoryId` | Expense categories for debits, income categories for credits |
+| `date` | Day the money moved (`YYYY-MM-DD`); decides which month file it lives in |
+| `paymentMethod` | UPI, debit/credit card, cash, net banking, wallet, other |
+| `necessity` | `need` / `want` / null, for debits only. Powers the needs-vs-wants split |
+| `tags` | Free-form, e.g. `goa-trip` |
+| `notes` | Anything else |
+| `createdAt` / `updatedAt` | Timestamps; `updatedAt` resolves sync conflicts |
+
+## Layout
+
+```
+src/data/     store.ts (on-device data + all queries), sync.ts, files.ts, github.ts, idb.ts
+src/          React UI (Vite)
+public/       icons, manifest, service worker (offline)
+```
+
+## Roadmap ideas
+
+- Recurring transactions (rent, subscriptions)
+- Accounts and balances, transfers
+- Month-over-month trends
+- AI monthly report: a GitHub Actions workflow in the data repo sends the month to Claude and commits `reports/YYYY-MM.md`

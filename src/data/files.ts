@@ -1,0 +1,220 @@
+// How ledger data is laid out as files in the GitHub repo, and how two copies merge.
+//
+//   categories.json            all categories
+//   settings.json              currency etc.
+//   transactions/2026-12.json  one file per month, one transaction per line
+//
+// Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
+// tombstones so they propagate. A record missing from a file never means "deleted".
+
+import type { StoredCategory, StoredSettings, StoredTxn } from '../types';
+import type { LedgerData } from './store';
+
+export const CATEGORIES_PATH = 'categories.json';
+export const SETTINGS_PATH = 'settings.json';
+export const monthPath = (month: string) => `transactions/${month}.json`;
+const MONTH_PATH_RE = /^transactions\/(\d{4}-\d{2})\.json$/;
+
+export const isLedgerPath = (p: string) => p === CATEGORIES_PATH || p === SETTINGS_PATH || MONTH_PATH_RE.test(p);
+
+/** Tombstones older than this are dropped; every device will have synced long before. */
+const TOMBSTONE_TTL_MS = 180 * 24 * 3600 * 1000;
+
+// ---------- serialisation (stable key order + sorting so git diffs stay minimal) ----------
+
+function txnLine(t: StoredTxn) {
+  if ('deleted' in t) return JSON.stringify({ id: t.id, date: t.date, deleted: true, updatedAt: t.updatedAt });
+  return JSON.stringify({
+    id: t.id,
+    date: t.date,
+    name: t.name,
+    amount: t.amount,
+    type: t.type,
+    categoryId: t.categoryId,
+    paymentMethod: t.paymentMethod,
+    necessity: t.necessity,
+    tags: t.tags,
+    notes: t.notes,
+    createdAt: t.createdAt,
+    updatedAt: t.updatedAt,
+  });
+}
+
+function categoryLine(c: StoredCategory) {
+  if ('deleted' in c) return JSON.stringify({ id: c.id, deleted: true, updatedAt: c.updatedAt });
+  return JSON.stringify({ id: c.id, name: c.name, kind: c.kind, monthlyBudget: c.monthlyBudget, updatedAt: c.updatedAt });
+}
+
+const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
+
+function serializeMonth(month: string, records: StoredTxn[]) {
+  const sorted = [...records].sort(
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      ('createdAt' in a ? a.createdAt : '').localeCompare('createdAt' in b ? b.createdAt : '') ||
+      a.id.localeCompare(b.id),
+  );
+  return `{\n  "format": "ledger/transactions@1",\n  "month": "${month}",\n  "transactions": ${listBlock(sorted.map(txnLine))}\n}\n`;
+}
+
+function serializeCategories(records: StoredCategory[]) {
+  const sorted = [...records].sort((a, b) => a.id.localeCompare(b.id));
+  return `{\n  "format": "ledger/categories@1",\n  "categories": ${listBlock(sorted.map(categoryLine))}\n}\n`;
+}
+
+function serializeSettings(s: StoredSettings) {
+  return JSON.stringify({ format: 'ledger/settings@1', currency: s.currency, updatedAt: s.updatedAt }, null, 2) + '\n';
+}
+
+/**
+ * The full set of files that represent `data`. `existingPaths` are files already in the repo:
+ * a month file whose records have all moved elsewhere is rewritten as empty, not left stale.
+ */
+export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<string, string> {
+  const files = new Map<string, string>();
+  files.set(CATEGORIES_PATH, serializeCategories([...data.categories.values()]));
+  files.set(SETTINGS_PATH, serializeSettings(data.settings));
+  const byMonth = new Map<string, StoredTxn[]>();
+  for (const p of existingPaths) {
+    const m = p.match(MONTH_PATH_RE);
+    if (m) byMonth.set(m[1], []);
+  }
+  for (const t of data.transactions.values()) {
+    const m = t.date.slice(0, 7);
+    if (!byMonth.has(m)) byMonth.set(m, []);
+    byMonth.get(m)!.push(t);
+  }
+  for (const [m, list] of byMonth) files.set(monthPath(m), serializeMonth(m, list));
+  return files;
+}
+
+// ---------- parsing (defensive: the repo is plain text anyone with access can edit) ----------
+
+export type ParsedFile =
+  | { kind: 'transactions'; records: StoredTxn[] }
+  | { kind: 'categories'; records: StoredCategory[] }
+  | { kind: 'settings'; settings: StoredSettings };
+
+const str = (v: unknown): v is string => typeof v === 'string';
+
+function validTxn(r: any): StoredTxn | null {
+  if (!r || !str(r.id) || !str(r.date) || !str(r.updatedAt) || !/^\d{4}-\d{2}-\d{2}$/.test(r.date)) return null;
+  if (r.deleted === true) return { id: r.id, date: r.date, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.name) || !Number.isInteger(r.amount) || r.amount <= 0) return null;
+  if (r.type !== 'debit' && r.type !== 'credit') return null;
+  if (!str(r.categoryId)) return null;
+  return {
+    id: r.id,
+    date: r.date,
+    name: r.name,
+    amount: r.amount,
+    type: r.type,
+    categoryId: r.categoryId,
+    paymentMethod: str(r.paymentMethod) ? r.paymentMethod : 'other',
+    necessity: r.necessity === 'need' || r.necessity === 'want' ? r.necessity : null,
+    tags: Array.isArray(r.tags) ? r.tags.filter(str) : [],
+    notes: str(r.notes) ? r.notes : '',
+    createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function validCategory(r: any): StoredCategory | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.name) || (r.kind !== 'expense' && r.kind !== 'income')) return null;
+  const budget = Number.isInteger(r.monthlyBudget) && r.monthlyBudget > 0 ? r.monthlyBudget : null;
+  return { id: r.id, name: r.name, kind: r.kind, monthlyBudget: budget, updatedAt: r.updatedAt };
+}
+
+/** Returns null if the file can't be understood; the caller must then leave it untouched. */
+export function parseFile(path: string, text: string): ParsedFile | null {
+  let json: any;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (path === CATEGORIES_PATH) {
+    if (!Array.isArray(json?.categories)) return null;
+    return { kind: 'categories', records: json.categories.map(validCategory).filter(Boolean) };
+  }
+  if (path === SETTINGS_PATH) {
+    if (!str(json?.currency) || !str(json?.updatedAt)) return null;
+    return { kind: 'settings', settings: { currency: json.currency, updatedAt: json.updatedAt } };
+  }
+  if (MONTH_PATH_RE.test(path)) {
+    if (!Array.isArray(json?.transactions)) return null;
+    return { kind: 'transactions', records: json.transactions.map(validTxn).filter(Boolean) };
+  }
+  return null;
+}
+
+// ---------- merging ----------
+
+/** Deterministic winner so every device picks the same one, even on equal timestamps. */
+function newer<T extends { updatedAt: string }>(a: T, b: T): T {
+  if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
+  return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
+}
+
+/** Merge a parsed remote file into local data. Returns true if local data changed. */
+export function mergeInto(data: LedgerData, file: ParsedFile): boolean {
+  let changed = false;
+  if (file.kind === 'settings') {
+    const win = newer(data.settings, file.settings);
+    if (win !== data.settings) {
+      data.settings = win;
+      changed = true;
+    }
+    return changed;
+  }
+  const map = (file.kind === 'transactions' ? data.transactions : data.categories) as Map<string, { updatedAt: string }>;
+  for (const remote of file.records) {
+    const local = map.get(remote.id);
+    if (!local || newer(local, remote) === remote) {
+      if (!local || JSON.stringify(local) !== JSON.stringify(remote)) {
+        map.set(remote.id, remote);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/** Drop tombstones every device has had ample time to see. Returns true if anything was removed. */
+export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
+  let changed = false;
+  for (const map of [data.transactions, data.categories] as Map<string, { deleted?: true; updatedAt: string }>[]) {
+    for (const [id, r] of map) {
+      if (r.deleted && now - Date.parse(r.updatedAt) > TOMBSTONE_TTL_MS) {
+        map.delete(id);
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+export const DATA_REPO_README = `# Ledger data
+
+This private repository is the sync store for the Ledger expense tracker app.
+The app keeps its own copy on each device and commits here whenever something changes.
+
+## Files
+
+- \`categories.json\`: expense and income categories, with optional monthly budgets
+- \`settings.json\`: display currency
+- \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
+
+## Conventions
+
+- **Amounts are integers in minor units** (paise/cents): \`16550\` means 165.50.
+- \`type\` is \`debit\` (money out) or \`credit\` (money in).
+- Records carry an \`updatedAt\` timestamp; when two devices edit the same record, the newer edit wins.
+- A deleted record stays for a while as \`{ "id", "deleted": true, "updatedAt" }\` so the deletion reaches every device.
+
+You can edit these files by hand: keep them valid JSON and set \`updatedAt\` on any record you change to the
+current time (e.g. \`2026-12-13T10:00:00.000Z\`) so your edit wins. The app merges it on its next sync.
+A file the app can't parse is left untouched and reported in the app's sync status.
+`;

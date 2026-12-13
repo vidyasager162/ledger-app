@@ -1,0 +1,111 @@
+// Core data types.
+// Money is always stored as integer minor units (paise / cents) so totals never
+// drift from floating-point rounding.
+
+export type TxnType = 'debit' | 'credit';
+
+export const PAYMENT_METHODS = [
+  'upi',
+  'debit_card',
+  'credit_card',
+  'cash',
+  'net_banking',
+  'wallet',
+  'other',
+] as const;
+export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
+
+export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
+  upi: 'UPI',
+  debit_card: 'Debit card',
+  credit_card: 'Credit card',
+  cash: 'Cash',
+  net_banking: 'Net banking',
+  wallet: 'Wallet',
+  other: 'Other',
+};
+
+/** Was this spend essential? Only meaningful for debits. */
+export type Necessity = 'need' | 'want';
+
+export type CategoryKind = 'expense' | 'income';
+
+export interface Category {
+  id: string;
+  name: string;
+  kind: CategoryKind;
+  /** Monthly budget in minor units; null = no budget set. */
+  monthlyBudget: number | null;
+  updatedAt: string;
+  /** Computed, never stored. */
+  transactionCount?: number;
+}
+
+export type CategoryInput = Pick<Category, 'name' | 'kind' | 'monthlyBudget'>;
+
+export interface Transaction {
+  id: string;
+  name: string;
+  /** Always positive, in minor units. Direction comes from `type`. */
+  amount: number;
+  type: TxnType;
+  categoryId: string;
+  /** YYYY-MM-DD, the day the money moved. */
+  date: string;
+  paymentMethod: PaymentMethod;
+  necessity: Necessity | null;
+  notes: string;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TransactionInput = Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>;
+
+/**
+ * A deleted record is kept as a small "tombstone" so the deletion reaches every
+ * device on sync instead of the record being resurrected from another copy.
+ */
+export interface TxnTombstone {
+  id: string;
+  date: string;
+  deleted: true;
+  updatedAt: string;
+}
+export interface CategoryTombstone {
+  id: string;
+  deleted: true;
+  updatedAt: string;
+}
+export type StoredTxn = Transaction | TxnTombstone;
+export type StoredCategory = Category | CategoryTombstone;
+
+export interface Settings {
+  currency: string;
+}
+export type StoredSettings = Settings & { updatedAt: string };
+
+export interface CategorySpend {
+  categoryId: string;
+  name: string;
+  amount: number;
+  count: number;
+  budget: number | null;
+}
+
+export interface MonthSummary {
+  month: string; // YYYY-MM
+  totalDebit: number;
+  totalCredit: number;
+  net: number;
+  transactionCount: number;
+  previousMonthDebit: number;
+  /** Spending per expense category, largest first. */
+  byCategory: CategorySpend[];
+  /** Income per income category, largest first. */
+  incomeByCategory: CategorySpend[];
+  /** One entry per calendar day of the month. */
+  daily: { date: string; debit: number; credit: number }[];
+  necessity: { need: number; want: number; unmarked: number };
+  byPaymentMethod: { method: PaymentMethod; amount: number }[];
+}

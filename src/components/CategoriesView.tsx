@@ -1,0 +1,234 @@
+import { useState } from 'react';
+import type { Category, CategoryKind } from '../types';
+import { api } from '../api';
+import { getCurrency, money, parseAmount } from '../format';
+import { exportCsv } from '../download';
+import { SyncCard } from './SyncCard';
+
+interface Props {
+  categories: Category[];
+  currency: string;
+  onChanged: () => void;
+  onCurrencyChange: (c: string) => Promise<void>;
+  notify: (text: string) => void;
+}
+
+const CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'AED', 'SGD', 'CAD', 'AUD', 'JPY'];
+
+export function CategoriesView({ categories, currency, onChanged, onCurrencyChange, notify }: Props) {
+  return (
+    <div className="cats">
+      <SyncCard notify={notify} />
+      <CategoryGroup
+        title="Expense categories"
+        hint="Set a monthly budget on any category to track it live on the Overview. Leave blank for no budget."
+        kind="expense"
+        categories={categories}
+        onChanged={onChanged}
+        notify={notify}
+      />
+      <CategoryGroup title="Income categories" kind="income" categories={categories} onChanged={onChanged} notify={notify} />
+
+      <div className="card">
+        <h3>Settings</h3>
+        <label className="field inline">
+          <span>Currency</span>
+          <select value={currency} onChange={(e) => onCurrencyChange(e.target.value).then(() => notify('Currency updated'))}>
+            {[...new Set([currency, ...CURRENCIES])].map((c) => (
+              <option key={c}>{c}</option>
+            ))}
+          </select>
+        </label>
+        <p className="muted small">Only changes how amounts are displayed — no conversion is applied.</p>
+        <button type="button" className="btn ghost" onClick={exportCsv}>
+          Export all transactions (CSV)
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function CategoryGroup({
+  title,
+  hint,
+  kind,
+  categories,
+  onChanged,
+  notify,
+}: {
+  title: string;
+  hint?: string;
+  kind: CategoryKind;
+  categories: Category[];
+  onChanged: () => void;
+  notify: (t: string) => void;
+}) {
+  const list = categories.filter((c) => c.kind === kind);
+  const [newName, setNewName] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const totalBudget = list.reduce((a, c) => a + (c.monthlyBudget ?? 0), 0);
+
+  const add = async () => {
+    if (!newName.trim()) return;
+    try {
+      await api.createCategory({ name: newName.trim(), kind, monthlyBudget: null });
+      setNewName('');
+      setError(null);
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <div className={`card cat-group ${kind}`}>
+      <div className="card-head">
+        <h3>{title}</h3>
+        {kind === 'expense' && totalBudget > 0 && (
+          <span className="muted small">Total budget {money(totalBudget, { short: true })}/mo</span>
+        )}
+      </div>
+      {hint && <p className="muted small">{hint}</p>}
+      <ul className="cat-list">
+        {list.map((c) => (
+          <CategoryRow key={c.id} cat={c} siblings={list} onChanged={onChanged} notify={notify} />
+        ))}
+      </ul>
+      <form
+        className="add-cat"
+        onSubmit={(e) => {
+          e.preventDefault();
+          add();
+        }}
+      >
+        <input placeholder={`New ${kind} category`} value={newName} onChange={(e) => setNewName(e.target.value)} maxLength={40} />
+        <button className="btn" type="submit" disabled={!newName.trim()}>
+          Add
+        </button>
+      </form>
+      {error && <p className="form-error">{error}</p>}
+    </div>
+  );
+}
+
+function CategoryRow({
+  cat,
+  siblings,
+  onChanged,
+  notify,
+}: {
+  cat: Category;
+  siblings: Category[];
+  onChanged: () => void;
+  notify: (t: string) => void;
+}) {
+  const [name, setName] = useState(cat.name);
+  const [budgetText, setBudgetText] = useState(cat.monthlyBudget ? String(cat.monthlyBudget / 100) : '');
+  const [deleting, setDeleting] = useState(false);
+  const [moveTo, setMoveTo] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async (patch: Partial<Category>) => {
+    try {
+      await api.updateCategory(cat.id, { name: cat.name, kind: cat.kind, monthlyBudget: cat.monthlyBudget, ...patch });
+      setError(null);
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+      setName(cat.name);
+    }
+  };
+
+  const commitName = () => {
+    if (name.trim() && name.trim() !== cat.name) save({ name: name.trim() });
+    else setName(cat.name);
+  };
+
+  const commitBudget = () => {
+    const parsed = budgetText.trim() === '' ? null : parseAmount(budgetText);
+    if (budgetText.trim() !== '' && parsed === null) {
+      setError('Budget must be a positive number');
+      return;
+    }
+    if (parsed !== cat.monthlyBudget) {
+      save({ monthlyBudget: parsed }).then(() => notify(parsed ? `Budget for ${cat.name} set to ${money(parsed, { short: true })}` : `Budget removed for ${cat.name}`));
+    }
+  };
+
+  const remove = async () => {
+    try {
+      await api.deleteCategory(cat.id, moveTo || undefined);
+      notify(`Deleted ${cat.name}`);
+      onChanged();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  const count = cat.transactionCount ?? 0;
+  const symbol = new Intl.NumberFormat(undefined, { style: 'currency', currency: getCurrency() })
+    .formatToParts(0)
+    .find((p) => p.type === 'currency')?.value;
+
+  return (
+    <li className="cat-row">
+      <input
+        className="cat-name"
+        value={name}
+        aria-label="Category name"
+        onChange={(e) => setName(e.target.value)}
+        onBlur={commitName}
+        onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+      />
+      <span className="muted small cat-count">{count} txn</span>
+      {cat.kind === 'expense' && (
+        <label className="budget-input" title="Monthly budget">
+          <span className="muted">{symbol}</span>
+          <input
+            inputMode="decimal"
+            placeholder="Budget"
+            value={budgetText}
+            aria-label={`Monthly budget for ${cat.name}`}
+            onChange={(e) => setBudgetText(e.target.value)}
+            onBlur={commitBudget}
+            onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
+          />
+          <span className="muted small per-month">/mo</span>
+        </label>
+      )}
+      <button className="icon-btn danger" aria-label={`Delete ${cat.name}`} onClick={() => setDeleting((d) => !d)}>
+        🗑
+      </button>
+      {deleting && (
+        <div className="cat-delete">
+          {count > 0 ? (
+            <>
+              <span>
+                Move its {count} transaction{count === 1 ? '' : 's'} to
+              </span>
+              <select value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
+                <option value="">Choose…</option>
+                {siblings
+                  .filter((s) => s.id !== cat.id)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+              </select>
+            </>
+          ) : (
+            <span>Delete “{cat.name}”?</span>
+          )}
+          <button className="btn danger" disabled={count > 0 && !moveTo} onClick={remove}>
+            Delete
+          </button>
+          <button className="btn ghost" onClick={() => setDeleting(false)}>
+            Cancel
+          </button>
+        </div>
+      )}
+      {error && <p className="form-error cat-error">{error}</p>}
+    </li>
+  );
+}
