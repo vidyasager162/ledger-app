@@ -14,6 +14,7 @@ import {
   type TxnType,
 } from '../types';
 import { api, previewNext } from '../api';
+import { SplitEditor, fromDraft, toDraft } from './SplitEditor';
 import { addDays, describeSchedule, isRealDate, occurrences } from '../data/recurrence';
 import { futureLabel, parseAmount, todayISO } from '../format';
 
@@ -38,6 +39,7 @@ export function RecurringForm({ initial, categories, onClose, onSaved, onDelete 
   const [endDate, setEndDate] = useState(initial?.endDate ?? '');
   const [method, setMethod] = useState<PaymentMethod>(initial?.paymentMethod ?? 'upi');
   const [necessity, setNecessity] = useState<Necessity | null>(initial?.necessity ?? null);
+  const [split, setSplit] = useState(() => toDraft(initial?.split));
   const [paused, setPaused] = useState(initial?.paused ?? false);
   const [backfill, setBackfill] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +74,7 @@ export function RecurringForm({ initial, categories, onClose, onSaved, onDelete 
       necessity,
       notes: initial?.notes ?? '',
       tags: initial?.tags ?? [],
+      split: fromDraft(split),
       frequency,
       startDate,
       endDate: endDate || null,
@@ -206,6 +209,8 @@ export function RecurringForm({ initial, categories, onClose, onSaved, onDelete 
             Also add the {missed} earlier {missed === 1 ? 'entry' : 'entries'}. Leave off if you’ve already logged them.
           </label>
         )}
+
+        <SplitEditor amount={parseAmount(amountText)} value={split} onChange={setSplit} />
 
         <fieldset className="field">
           <legend>Paid via</legend>

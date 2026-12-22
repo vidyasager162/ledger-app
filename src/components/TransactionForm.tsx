@@ -12,6 +12,7 @@ import {
   type TxnType,
 } from '../types';
 import { api, type Suggestion } from '../api';
+import { SplitEditor, fromDraft, toDraft } from './SplitEditor';
 import { describeSchedule, isRecurringTxnId } from '../data/recurrence';
 import { money, parseAmount, todayISO } from '../format';
 
@@ -45,6 +46,7 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
   const [tagsText, setTagsText] = useState(initial?.tags.join(', ') ?? '');
   const [notes, setNotes] = useState(initial?.notes ?? '');
   const [showMore, setShowMore] = useState(Boolean(initial?.notes || initial?.tags.length));
+  const [split, setSplit] = useState(() => toDraft(initial?.split));
   const [repeat, setRepeat] = useState<Frequency | ''>('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -115,6 +117,7 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
       paymentMethod: method,
       necessity: type === 'debit' ? necessity : null,
       notes,
+      split: fromDraft(split),
       tags: tagsText.split(/[,#]/).map((t) => t.trim()).filter(Boolean),
     };
 
@@ -136,6 +139,7 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
         setTagsText('');
         setNecessity(null);
         setRepeat('');
+        setSplit(null);
         categoryTouched.current = false;
         api.suggestions().then(setSuggestions).catch(() => {});
         amountRef.current?.focus();
@@ -256,6 +260,8 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
             <input type="date" value={date} max={todayISO()} onChange={(e) => setDate(e.target.value)} />
           </label>
         </div>
+
+        <SplitEditor amount={parsed} value={split} onChange={setSplit} />
 
         <fieldset className="field">
           <legend>Paid via</legend>

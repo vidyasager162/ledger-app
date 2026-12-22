@@ -64,13 +64,21 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 - Deletion markers for these entries are never cleaned up; they stop the rule adding the entry again.
 - Rule changes affect future entries only, and rescheduling or resuming never fills in past dates.
 
+## How sharing works
+
+- Every total, chart and budget counts only your share. The full amount stays on the transaction.
+- In an equal split, any leftover paise go to you, so the shares always add up exactly.
+- A recurring rule's split is copied onto each entry it adds.
+- Ledger doesn't track who has paid you back.
+
 ## Transaction model
 
 | Field | Notes |
 |---|---|
 | `id` | Random UUID |
 | `name` | What it was: "Swiggy dinner", "December salary" |
-| `amount` | Integer minor units (paise), always positive |
+| `amount` | The full amount, in integer minor units (paise), always positive |
+| `split` | Only on shared transactions: `mode` (`equal` / `custom`) and the other `people` with their amounts. Your share is `amount` minus theirs |
 | `type` | `debit` (money out) or `credit` (money in) |
 | `categoryId` | Expense categories for debits, income categories for credits |
 | `date` | Day the money moved (`YYYY-MM-DD`); decides which month file it lives in |

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { RecurringRule } from '../types';
 import { api } from '../api';
+import { myShare, othersShare } from '../data/split';
 import { futureLabel, money } from '../format';
 
 const DAYS = 30;
@@ -18,7 +19,9 @@ export function UpcomingCard({ version, onManage }: { version: number; onManage:
   }, [version]);
 
   if (!items.length) return null;
-  const out = items.filter((i) => i.rule.type === 'debit').reduce((a, i) => a + i.rule.amount, 0);
+  const debits = items.filter((i) => i.rule.type === 'debit').map((i) => i.rule);
+  const out = debits.reduce((a, r) => a + myShare(r), 0);
+  const others = debits.reduce((a, r) => a + othersShare(r), 0);
 
   return (
     <div className="card">
@@ -28,9 +31,10 @@ export function UpcomingCard({ version, onManage }: { version: number; onManage:
           Manage
         </button>
       </div>
-      {out > 0 && (
+      {out + others > 0 && (
         <p className="muted small upcoming-total">
           <strong>{money(out, { short: true })}</strong> due to go out
+          {others > 0 && ` for you, plus ${money(others, { short: true })} for others`}
         </p>
       )}
       <table className="mini-table">
@@ -41,7 +45,7 @@ export function UpcomingCard({ version, onManage }: { version: number; onManage:
               <td className="muted">{futureLabel(date)}</td>
               <td className={rule.type === 'credit' ? 'num pos' : 'num'}>
                 {rule.type === 'credit' ? '+' : '−'}
-                {money(rule.amount, { short: true })}
+                {money(myShare(rule), { short: true })}
               </td>
             </tr>
           ))}

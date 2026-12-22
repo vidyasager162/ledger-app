@@ -1,7 +1,7 @@
 // End-to-end sync tests: two simulated devices against an in-memory fake of the GitHub API.
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RecurringInput, TransactionInput } from '../types';
+import type { RecurringInput, Split, TransactionInput } from '../types';
 
 
 // ---------- fake GitHub ----------
@@ -512,5 +512,126 @@ describe('recurring transactions', () => {
     await a.sync.connect('me/ledger-data', 'tok');
     expect(gh.files()['recurring.json']).toBeUndefined();
     expect(await a.store.api.recurring()).toEqual([]);
+  });
+});
+
+// ---------- shared transactions ----------
+
+const equal = (...names: string[]): Split => ({ mode: 'equal', people: names.map((name) => ({ name, amount: 0 })) });
+const custom = (...amounts: number[]): Split => ({ mode: 'custom', people: amounts.map((amount, i) => ({ name: `P${i}`, amount })) });
+
+describe('shared transactions', () => {
+  beforeEach(() => at('2026-12-22'));
+
+  it('rent split with 3 others counts a quarter everywhere, and keeps the full amount', async () => {
+    const a = await newDevice();
+    const t = await a.store.api.createTransaction(
+      txn({ name: 'Rent', amount: 2200000, categoryId: 'exp-rent', split: equal('Asha', 'Ravi', '') }),
+    );
+    expect(t.amount).toBe(2200000);
+    expect(t.split!.people.map((p) => p.amount)).toEqual([550000, 550000, 550000]);
+    const s = await a.store.api.summary('2026-12');
+    expect(s).toMatchObject({ totalDebit: 550000, othersDebit: 1650000, net: -550000 });
+    expect(s.byCategory[0].amount).toBe(550000);
+    expect(s.daily[9].debit).toBe(550000);
+    expect(s.necessity.want).toBe(550000);
+    expect(s.byPaymentMethod).toEqual([{ method: 'upi', amount: 550000 }]);
+    expect((await a.store.api.summary('2027-01')).previousMonthDebit).toBe(550000);
+    expect((await a.store.api.transactions({ q: 'asha' })).length).toBe(1);
+    expect(await a.store.api.people()).toEqual(['Asha', 'Ravi']);
+    const csv = a.store.api.exportCsv().split('\n')[1];
+    expect(csv).toContain('22000.00');
+    expect(csv).toContain('5500.00,Asha: 5500.00; Ravi: 5500.00; Person 3: 5500.00');
+  });
+
+  it('uneven equal splits still add up to the last paisa', async () => {
+    const { myShare } = await import('./split');
+    const a = await newDevice();
+    for (const [amount, others] of [[10000, 2], [10001, 6], [99999, 3], [7, 6]]) {
+      const t = await a.store.api.createTransaction(txn({ amount, split: equal(...Array(others).fill('')) }));
+      const parts = t.split!.people.map((p) => p.amount);
+      expect(new Set(parts).size).toBe(1);
+      expect(myShare(t) + parts.reduce((x, y) => x + y, 0)).toBe(amount);
+      expect(myShare(t)).toBeGreaterThanOrEqual(parts[0]);
+    }
+  });
+
+  it('custom splits: any amounts up to the total, including all of it', async () => {
+    const a = await newDevice();
+    const make = (split: Split) => a.store.api.createTransaction(txn({ amount: 100000, split }));
+    await make(custom(20000, 50000));
+    expect((await a.store.api.summary('2026-12')).totalDebit).toBe(30000);
+    await make(custom(100000)); // paid entirely for someone else
+    expect(await a.store.api.summary('2026-12')).toMatchObject({ totalDebit: 30000, othersDebit: 170000 });
+    await expect(make(custom(60000, 50000))).rejects.toThrow(/more than the total/);
+    await expect(make(custom(20000, 0))).rejects.toThrow(/amount for each person/);
+    await expect(a.store.api.createTransaction(txn({ amount: 2, split: equal('', '') }))).rejects.toThrow(/too small/);
+  });
+
+  it('changing the amount re-splits an equal share, and un-sharing removes it on every device', async () => {
+    const a = await newDevice();
+    const t = await a.store.api.createTransaction(txn({ amount: 40000, split: equal('Asha') }));
+    await a.sync.connect('me/ledger-data', 'tok');
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    const onB = async () => (await b.store.api.transactions({}))[0];
+    expect((await onB()).split).toEqual({ mode: 'equal', people: [{ name: 'Asha', amount: 20000 }] });
+
+    at('2026-12-23');
+    await a.store.api.updateTransaction(t.id, { ...t, amount: 60000 });
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    expect((await onB()).split!.people[0].amount).toBe(30000);
+
+    at('2026-12-24');
+    await a.store.api.updateTransaction(t.id, txn({ amount: 60000 }));
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    expect('split' in (await onB())).toBe(false);
+    expect((await b.store.api.summary('2026-12')).totalDebit).toBe(60000);
+  });
+
+  it('unshared data is written exactly as before, so nothing is rewritten on update', async () => {
+    const a = await newDevice();
+    await a.store.api.createTransaction(txn());
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(gh.files()['transactions/2026-12.json']).not.toContain('split');
+  });
+
+  it('a device on the previous version stripping splits does not lose them', async () => {
+    const a = await newDevice();
+    await a.store.api.createTransaction(txn({ amount: 40000, split: equal('Asha') }));
+    await a.sync.connect('me/ledger-data', 'tok');
+    const path = 'transactions/2026-12.json';
+    const stripped = gh.files()[path].replace(/,"split":\{.*?\]\}/, '');
+    expect(stripped).not.toContain('Asha');
+    gh.editFile(path, stripped);
+    await a.sync.syncNow();
+    expect((await a.store.api.summary('2026-12')).totalDebit).toBe(20000);
+    expect(gh.files()[path]).toContain('Asha');
+  });
+
+  it('ignores a nonsense split from a hand edit', async () => {
+    const { parseSplit } = await import('./split');
+    for (const bad of [null, 'x', { mode: 'equal' }, { mode: 'custom', people: [{ name: 'A', amount: -5 }] }, { mode: 'custom', people: [{ amount: 900 }] }, { mode: 'custom', people: [null] }])
+      expect(parseSplit(bad, 100)).toBeUndefined();
+  });
+
+  it('recurring items carry their split into every entry', async () => {
+    const a = await newDevice();
+    const { rule: r } = await a.store.api.createRecurring(rule({ split: equal('Asha', 'Ravi', 'Meera') }));
+    at('2027-01-05');
+    await a.store.postDue();
+    await a.store.api.updateRecurring(r.id, rule({ split: custom(700000) }));
+    at('2027-02-05');
+    await a.store.postDue();
+    expect((await a.store.api.summary('2027-01')).totalDebit).toBe(550000);
+    expect((await a.store.api.summary('2027-02')).totalDebit).toBe(1500000);
+    await a.store.api.createRepeating(txn({ amount: 1000, split: equal('Asha') }), 'monthly');
+    expect((await a.store.api.recurring()).every((x) => x.split)).toBe(true);
+    await a.sync.connect('me/ledger-data', 'tok');
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    expect((await b.store.api.recurring()).every((x) => x.split)).toBe(true);
   });
 });

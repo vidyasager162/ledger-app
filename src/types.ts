@@ -44,10 +44,23 @@ export interface Category {
 
 export type CategoryInput = Pick<Category, 'name' | 'kind' | 'monthlyBudget'>;
 
+/** Someone else's part of a shared transaction. */
+export interface SplitPerson {
+  /** May be empty: "3 others" is enough to split a bill. */
+  name: string;
+  /** Minor units. */
+  amount: number;
+}
+export interface Split {
+  mode: 'equal' | 'custom';
+  /** Everyone except you. */
+  people: SplitPerson[];
+}
+
 export interface Transaction {
   id: string;
   name: string;
-  /** Always positive, in minor units. Direction comes from `type`. */
+  /** The full amount that moved. Always positive, in minor units. Direction comes from `type`. */
   amount: number;
   type: TxnType;
   categoryId: string;
@@ -57,6 +70,8 @@ export interface Transaction {
   necessity: Necessity | null;
   notes: string;
   tags: string[];
+  /** Present only when shared; your share is `amount` minus everyone here. */
+  split?: Split;
   createdAt: string;
   updatedAt: string;
 }
@@ -121,10 +136,13 @@ export interface CategorySpend {
   budget: number | null;
 }
 
+/** All amounts are your share only. */
 export interface MonthSummary {
   month: string; // YYYY-MM
   totalDebit: number;
   totalCredit: number;
+  /** Other people's part of what you paid this month. */
+  othersDebit: number;
   net: number;
   transactionCount: number;
   previousMonthDebit: number;

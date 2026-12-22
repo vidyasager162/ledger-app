@@ -9,6 +9,7 @@
 // tombstones so they propagate. A record missing from a file never means "deleted".
 
 import { FREQUENCIES, type StoredCategory, type StoredRule, type StoredSettings, type StoredTxn } from '../types';
+import { parseSplit } from './split';
 import { isRealDate, isRecurringTxnId } from './recurrence';
 import type { LedgerData } from './store';
 
@@ -38,6 +39,7 @@ function txnLine(t: StoredTxn) {
     necessity: t.necessity,
     tags: t.tags,
     notes: t.notes,
+    split: t.split, // left out of the file when undefined
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });
@@ -65,6 +67,7 @@ function ruleLine(r: StoredRule) {
     necessity: r.necessity,
     tags: r.tags,
     notes: r.notes,
+    split: r.split,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   });
@@ -136,6 +139,7 @@ function validTxn(r: any): StoredTxn | null {
   if (!str(r.name) || !Number.isInteger(r.amount) || r.amount <= 0) return null;
   if (r.type !== 'debit' && r.type !== 'credit') return null;
   if (!str(r.categoryId)) return null;
+  const split = parseSplit(r.split, r.amount);
   return {
     id: r.id,
     date: r.date,
@@ -147,6 +151,7 @@ function validTxn(r: any): StoredTxn | null {
     necessity: r.necessity === 'need' || r.necessity === 'want' ? r.necessity : null,
     tags: Array.isArray(r.tags) ? r.tags.filter(str) : [],
     notes: str(r.notes) ? r.notes : '',
+    ...(split ? { split } : {}),
     createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
     updatedAt: r.updatedAt,
   };
@@ -209,6 +214,9 @@ export function parseFile(path: string, text: string): ParsedFile | null {
 /** Deterministic winner so every device picks the same one, even on equal timestamps. */
 function newer<T extends { updatedAt: string }>(a: T, b: T): T {
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
+  // A device still running a version from before splits drops them without touching updatedAt.
+  // Prefer the copy that still has one, so nothing is lost while devices update.
+  if ('split' in a !== 'split' in b) return 'split' in a ? a : b;
   return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
 }
 
@@ -268,6 +276,7 @@ The app keeps its own copy on each device and commits here whenever something ch
 
 - **Amounts are integers in minor units** (paise/cents): \`16550\` means 165.50.
 - \`type\` is \`debit\` (money out) or \`credit\` (money in).
+- \`amount\` is the full amount. If \`split\` is present, it lists the other people's shares; yours is what's left.
 - Records carry an \`updatedAt\` timestamp; when two devices edit the same record, the newer edit wins.
 - A deleted record stays for a while as \`{ "id", "deleted": true, "updatedAt" }\` so the deletion reaches every device.
 

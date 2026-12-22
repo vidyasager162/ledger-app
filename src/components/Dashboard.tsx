@@ -97,6 +97,12 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
         </Tile>
       </div>
 
+      {s.othersDebit > 0 && (
+        <p className="muted small share-note">
+          Shared spending counts only your share. You also paid {money(s.othersDebit)} for others this month.
+        </p>
+      )}
+
       <div className="card wide">
         <div className="card-head">
           <h3>Daily spending</h3>

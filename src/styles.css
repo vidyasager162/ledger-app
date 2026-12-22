@@ -567,3 +567,18 @@ code { font: 0.9em ui-monospace, monospace; background: var(--surface-2); paddin
 .modal .check input { margin-top: 3px; flex-shrink: 0; }
 .upcoming-total { margin: 0 0 8px; }
 .upcoming-total strong { color: var(--text); }
+
+/* ---------- sharing ---------- */
+.split { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; margin-top: 8px; }
+.split-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
+.split-head .chip { padding: 4px 12px; }
+.split-row { display: flex; align-items: center; gap: 8px; min-height: 46px; border-top: 1px solid var(--border); }
+.split-row.you { font-weight: 600; border-top: 0; padding-right: 40px; }
+.split-row .split-name { flex: 1; min-width: 0; }
+.split-row .split-amount { width: 104px; text-align: right; font-variant-numeric: tabular-nums; }
+.split-row .icon-btn { width: 32px; margin-right: -4px; font-size: 14px; }
+.split-row .over { color: var(--danger); }
+.split-add { margin-top: 8px; width: 100%; }
+.txn-amount { text-align: right; }
+.of-total { display: block; font-weight: 400; font-size: 12px; color: var(--text-2); }
+.share-note { margin: 0 4px; }

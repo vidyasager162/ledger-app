@@ -9,6 +9,7 @@ import { CategoriesView } from './components/CategoriesView';
 import { Toast, type ToastMsg } from './components/Toast';
 import { SyncBadge } from './components/SyncBadge';
 import { subscribe } from './data/store';
+import { myShare } from './data/split';
 import { onAutoPosted } from './data/autopost';
 import { RecurringView } from './components/RecurringView';
 import { RecurringForm } from './components/RecurringForm';
@@ -33,9 +34,9 @@ const TABS: { id: Tab; label: string; short: string }[] = [
   { id: 'categories', label: 'Budgets & settings', short: 'Settings' },
 ];
 
-/** "Rent (₹22,000)", or "3 recurring: Rent, Netflix, SIP". */
+/** Shows your share: "Rent (₹22,000)", or "3 recurring: Rent, Netflix, SIP". */
 function describePosted(posted: Transaction[]) {
-  if (posted.length === 1) return `${posted[0].name} (${money(posted[0].amount)})`;
+  if (posted.length === 1) return `${posted[0].name} (${money(myShare(posted[0]))})`;
   const names = [...new Set(posted.map((t) => t.name))];
   return `${posted.length} recurring: ${names.slice(0, 3).join(', ')}${names.length > 3 ? '…' : ''}`;
 }

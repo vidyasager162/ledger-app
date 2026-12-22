@@ -10,6 +10,7 @@ import {
 import { api } from '../api';
 import { dayLabel, money } from '../format';
 import { exportCsv } from '../download';
+import { myShare, othersShare } from '../data/split';
 import { isRecurringTxnId } from '../data/recurrence';
 
 interface Props {
@@ -62,8 +63,9 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
   const totals = useMemo(() => {
     let out = 0;
     let inn = 0;
-    for (const r of rows ?? []) r.type === 'debit' ? (out += r.amount) : (inn += r.amount);
-    return { out, inn };
+    let others = 0;
+    for (const r of rows ?? []) r.type === 'debit' ? (out += myShare(r), (others += othersShare(r))) : (inn += myShare(r));
+    return { out, inn, others };
   }, [rows]);
 
   const activeFilters = [type, categoryId, paymentMethod, allTime].filter(Boolean).length;
@@ -151,6 +153,7 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
           <span>
             In <strong className="pos">{money(totals.inn)}</strong>
           </span>
+          {totals.others > 0 && <span>Paid for others {money(totals.others)}</span>}
         </div>
       )}
 
@@ -173,7 +176,7 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
 
       <div className="day-groups">
         {groups.map(([date, items]) => {
-          const dayOut = items.filter((i) => i.type === 'debit').reduce((a, i) => a + i.amount, 0);
+          const dayOut = items.filter((i) => i.type === 'debit').reduce((a, i) => a + myShare(i), 0);
           return (
             <div key={date} className="day-group">
               <div className="day-head">
@@ -203,7 +206,12 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
                     </button>
                     <span className={t.type === 'credit' ? 'txn-amount pos' : 'txn-amount'}>
                       {t.type === 'credit' ? '+' : '−'}
-                      {money(t.amount)}
+                      {money(myShare(t))}
+                      {t.split && (
+                        <small className="of-total">
+                          of {money(t.amount)}, {t.split.people.length + 1} people
+                        </small>
+                      )}
                     </span>
                     <button
                       className="icon-btn danger"

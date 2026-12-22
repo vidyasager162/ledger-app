@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { Category, RecurringItem } from '../types';
 import { api } from '../api';
+import { myShare } from '../data/split';
 import { describeSchedule, monthlyEquivalent } from '../data/recurrence';
 import { futureLabel, money, todayISO } from '../format';
 
@@ -43,8 +44,9 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
 
   const active = items.filter((r) => r.nextDate);
   const perMonth = (type: 'debit' | 'credit') =>
-    active.filter((r) => r.type === type).reduce((a, r) => a + monthlyEquivalent(r.amount, r.frequency), 0);
+    active.filter((r) => r.type === type).reduce((a, r) => a + monthlyEquivalent(myShare(r), r.frequency), 0);
   const uneven = active.some((r) => r.frequency !== 'monthly');
+  const shared = active.some((r) => r.split);
   const catName = new Map(categories.map((c) => [c.id, c.name]));
 
   return (
@@ -59,7 +61,12 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
           <div className="tile-value">{money(perMonth('credit'), { short: true })}</div>
         </div>
       </div>
-      {uneven && <p className="muted small rec-note">Weekly, 3-monthly and yearly items are averaged per month.</p>}
+      {(uneven || shared) && (
+        <p className="muted small rec-note">
+          {uneven && 'Weekly, 3-monthly and yearly items are averaged per month. '}
+          {shared && 'Shared items count only your share.'}
+        </p>
+      )}
 
       <ul className="txn-list">
         {items.map((r) => (
@@ -73,7 +80,12 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
             </button>
             <span className={r.type === 'credit' ? 'txn-amount pos' : 'txn-amount'}>
               {r.type === 'credit' ? '+' : '−'}
-              {money(r.amount)}
+              {money(myShare(r))}
+              {r.split && (
+                <small className="of-total">
+                  of {money(r.amount)}, {r.split.people.length + 1} people
+                </small>
+              )}
             </span>
           </li>
         ))}

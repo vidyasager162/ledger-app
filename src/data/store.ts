@@ -24,6 +24,7 @@ import {
   type TxnType,
 } from '../types';
 import { idbGet, idbSet } from './idb';
+import { myShare, normalizeSplit, othersShare, personLabel } from './split';
 import { shiftMonth, todayISO } from '../format';
 import { addDays, isRealDate, occurrenceId, occurrences } from './recurrence';
 
@@ -111,6 +112,12 @@ export async function initStore() {
   navigator.storage?.persist?.().catch(() => {});
 }
 
+/** Drops `split: undefined`, so an unshared record looks the same however it was made. */
+function tidy<T extends { split?: unknown }>(r: T): T {
+  if (r.split === undefined) delete r.split;
+  return r;
+}
+
 async function persist() {
   const out: PersistedData = {
     version: 1,
@@ -176,6 +183,8 @@ function validateTxn(b: TransactionInput): TransactionInput {
     necessity,
     notes: (b.notes ?? '').trim().slice(0, 1000),
     tags,
+    // Always set, so that un-sharing a transaction clears its old split.
+    split: normalizeSplit(b.split, b.amount),
   };
 }
 
@@ -252,6 +261,7 @@ function buildEntry(r: RecurringRule, date: string): Transaction {
     necessity: r.necessity,
     notes: r.notes,
     tags: r.tags,
+    ...(r.split ? { split: r.split } : {}),
     createdAt: `${date}T00:00:00.000Z`,
     updatedAt: autoStamp(r),
   };
@@ -315,7 +325,8 @@ export const api = {
           (!q ||
             t.name.toLowerCase().includes(q) ||
             t.notes.toLowerCase().includes(q) ||
-            t.tags.some((tag) => tag.includes(q.replace(/^#/, '')))),
+            t.tags.some((tag) => tag.includes(q.replace(/^#/, ''))) ||
+            t.split?.people.some((p) => p.name.toLowerCase().includes(q))),
       )
       .sort(byNewest);
   },
@@ -323,7 +334,7 @@ export const api = {
   async createTransaction(input: TransactionInput): Promise<Transaction> {
     const v = validateTxn(input);
     const ts = nowISO();
-    const t: Transaction = { id: newId(), ...v, createdAt: ts, updatedAt: ts };
+    const t: Transaction = tidy({ id: newId(), ...v, createdAt: ts, updatedAt: ts });
     data.transactions.set(t.id, t);
     await commit(true);
     return t;
@@ -332,7 +343,7 @@ export const api = {
   async updateTransaction(id: string, input: TransactionInput): Promise<Transaction> {
     const existing = data.transactions.get(id);
     if (!existing || !isLiveTxn(existing)) throw new Error('Transaction not found');
-    const t: Transaction = { ...existing, ...validateTxn(input), updatedAt: nowISO() };
+    const t: Transaction = tidy({ ...existing, ...validateTxn(input), updatedAt: nowISO() });
     data.transactions.set(id, t);
     await commit(true);
     return t;
@@ -378,7 +389,7 @@ export const api = {
       createdAt: ts,
       updatedAt: ts,
     };
-    data.recurring.set(rule.id, rule);
+    data.recurring.set(rule.id, tidy(rule));
     const posted = addDue([rule]);
     await commit(true);
     return { rule, posted };
@@ -397,8 +408,8 @@ export const api = {
       createdAt: ts,
       updatedAt: ts,
     };
-    const t: Transaction = { id: occurrenceId(rule.id, date, frequency), ...fields, date, createdAt: ts, updatedAt: ts };
-    data.recurring.set(rule.id, rule);
+    const t: Transaction = tidy({ id: occurrenceId(rule.id, date, frequency), ...fields, date, createdAt: ts, updatedAt: ts });
+    data.recurring.set(rule.id, tidy(rule));
     data.transactions.set(t.id, t);
     await commit(true);
     return t;
@@ -422,7 +433,7 @@ export const api = {
       postFrom: rescheduled ? todayISO() : existing.postFrom,
       updatedAt: nowISO(),
     };
-    data.recurring.set(id, rule);
+    data.recurring.set(id, tidy(rule));
     posted.push(...addDue([rule]));
     await commit(true);
     return { rule, posted };
@@ -438,6 +449,14 @@ export const api = {
   async restoreRecurring(rule: RecurringRule): Promise<void> {
     data.recurring.set(rule.id, { ...rule, updatedAt: nowISO() });
     await commit(true);
+  },
+
+  /** Names you've shared with before, most frequent first. */
+  async people(): Promise<string[]> {
+    const uses = new Map<string, number>();
+    for (const t of [...liveTxns(), ...liveRules()])
+      for (const p of t.split?.people ?? []) if (p.name) uses.set(p.name, (uses.get(p.name) ?? 0) + 1);
+    return [...uses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([name]) => name);
   },
 
   /** Most-used past names, so the entry form can autocomplete and prefill category. */
@@ -516,7 +535,7 @@ export const api = {
     const all = liveTxns();
     const txns = all.filter((t) => t.date.startsWith(month));
     const prevMonth = shiftMonth(month, -1);
-    const sum = (list: Transaction[]) => list.reduce((a, t) => a + t.amount, 0);
+    const sum = (list: Transaction[]) => list.reduce((a, t) => a + myShare(t), 0);
     const debits = txns.filter((t) => t.type === 'debit');
     const credits = txns.filter((t) => t.type === 'credit');
 
@@ -542,12 +561,13 @@ export const api = {
     });
 
     const methods = new Map<PaymentMethod, number>();
-    for (const t of debits) methods.set(t.paymentMethod, (methods.get(t.paymentMethod) ?? 0) + t.amount);
+    for (const t of debits) methods.set(t.paymentMethod, (methods.get(t.paymentMethod) ?? 0) + myShare(t));
 
     return {
       month,
       totalDebit: sum(debits),
       totalCredit: sum(credits),
+      othersDebit: debits.reduce((a, t) => a + othersShare(t), 0),
       net: sum(credits) - sum(debits),
       transactionCount: txns.length,
       previousMonthDebit: sum(all.filter((t) => t.type === 'debit' && t.date.startsWith(prevMonth))),
@@ -559,7 +579,7 @@ export const api = {
         want: sum(debits.filter((t) => t.necessity === 'want')),
         unmarked: sum(debits.filter((t) => !t.necessity)),
       },
-      byPaymentMethod: [...methods.entries()].map(([method, amount]) => ({ method, amount })).sort((a, b) => b.amount - a.amount),
+      byPaymentMethod: [...methods.entries()].map(([method, amount]) => ({ method, amount })).filter((m) => m.amount > 0).sort((a, b) => b.amount - a.amount),
     };
   },
 
@@ -582,11 +602,13 @@ export const api = {
       const s = v === null || v === undefined ? '' : String(v);
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
-    const header = ['date', 'name', 'type', 'amount', 'category', 'payment_method', 'necessity', 'tags', 'notes'];
+    const sharedWith = (t: Transaction) =>
+      t.split?.people.map((p, i) => `${personLabel(p, i)}: ${(p.amount / 100).toFixed(2)}`).join('; ') ?? '';
+    const header = ['date', 'name', 'type', 'amount', 'category', 'payment_method', 'necessity', 'tags', 'notes', 'my_share', 'shared_with'];
     const rows = liveTxns()
       .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt))
       .map((t) =>
-        [t.date, t.name, t.type, (t.amount / 100).toFixed(2), catName.get(t.categoryId) ?? '', t.paymentMethod, t.necessity, t.tags.join(' '), t.notes]
+        [t.date, t.name, t.type, (t.amount / 100).toFixed(2), catName.get(t.categoryId) ?? '', t.paymentMethod, t.necessity, t.tags.join(' '), t.notes, (myShare(t) / 100).toFixed(2), sharedWith(t)]
           .map(esc)
           .join(','),
       );
