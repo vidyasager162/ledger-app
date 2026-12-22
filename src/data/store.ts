@@ -2,15 +2,21 @@
 // instant and works offline; sync.ts mirrors this data to GitHub in the background.
 
 import {
+  FREQUENCIES,
   PAYMENT_METHODS,
   type Category,
   type CategoryInput,
   type CategorySpend,
+  type Frequency,
   type MonthSummary,
   type Necessity,
   type PaymentMethod,
+  type RecurringInput,
+  type RecurringItem,
+  type RecurringRule,
   type Settings,
   type StoredCategory,
+  type StoredRule,
   type StoredSettings,
   type StoredTxn,
   type Transaction,
@@ -18,11 +24,13 @@ import {
   type TxnType,
 } from '../types';
 import { idbGet, idbSet } from './idb';
-import { shiftMonth } from '../format';
+import { shiftMonth, todayISO } from '../format';
+import { addDays, isRealDate, occurrenceId, occurrences } from './recurrence';
 
 export interface LedgerData {
   transactions: Map<string, StoredTxn>;
   categories: Map<string, StoredCategory>;
+  recurring: Map<string, StoredRule>;
   settings: StoredSettings;
 }
 
@@ -30,6 +38,8 @@ interface PersistedData {
   version: 1;
   transactions: StoredTxn[];
   categories: StoredCategory[];
+  /** Absent in data saved before recurring transactions existed. */
+  recurring?: StoredRule[];
   settings: StoredSettings;
 }
 
@@ -82,6 +92,7 @@ function freshData(): LedgerData {
     categories: new Map(
       DEFAULT_CATEGORIES.map(([id, name, kind]) => [id, { id, name, kind, monthlyBudget: null, updatedAt: EPOCH }]),
     ),
+    recurring: new Map(),
     settings: { currency: 'INR', updatedAt: EPOCH },
   };
 }
@@ -92,6 +103,7 @@ export async function initStore() {
     ? {
         transactions: new Map(saved.transactions.map((t) => [t.id, t])),
         categories: new Map(saved.categories.map((c) => [c.id, c])),
+        recurring: new Map((saved.recurring ?? []).map((r) => [r.id, r])),
         settings: saved.settings,
       }
     : freshData();
@@ -104,6 +116,7 @@ async function persist() {
     version: 1,
     transactions: [...data.transactions.values()],
     categories: [...data.categories.values()],
+    recurring: [...data.recurring.values()],
     settings: data.settings,
   };
   await idbSet('data', out);
@@ -135,6 +148,8 @@ export const getData = () => data;
 const isLiveTxn = (t: StoredTxn): t is Transaction => !('deleted' in t);
 const isLiveCat = (c: StoredCategory): c is Category => !('deleted' in c);
 const liveTxns = () => [...data.transactions.values()].filter(isLiveTxn);
+const isLiveRule = (r: StoredRule): r is RecurringRule => !('deleted' in r);
+const liveRules = () => [...data.recurring.values()].filter(isLiveRule);
 const liveCats = () => [...data.categories.values()].filter(isLiveCat);
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -177,6 +192,92 @@ function validateCategory(b: CategoryInput, selfId?: string): CategoryInput {
     if (budget === 0) budget = null;
   }
   return { name, kind: b.kind, monthlyBudget: budget ?? null };
+}
+
+// ---------- recurring ----------
+
+function validateRule(b: RecurringInput): RecurringInput {
+  const { date: startDate, ...fields } = validateTxn({ ...b, date: b.startDate });
+  if (!isRealDate(startDate) || startDate < '2000-01-01') throw new Error('Pick a valid date');
+  if (!FREQUENCIES.includes(b.frequency)) throw new Error('Pick how often it repeats');
+  const endDate = b.endDate || null;
+  if (endDate && !isRealDate(endDate)) throw new Error('Pick a valid end date');
+  if (endDate && endDate < startDate) throw new Error('The end date is before the first date');
+  return { ...fields, startDate, frequency: b.frequency, endDate, paused: Boolean(b.paused) };
+}
+
+/** Upcoming dates that will actually be added: skips periods this rule has already covered. */
+function pendingDates(r: RecurringRule, from: string, to: string) {
+  if (r.paused) return [];
+  return occurrences(r, from > r.postFrom ? from : r.postFrom, to).filter(
+    (d) => !data.transactions.has(occurrenceId(r.id, d, r.frequency)),
+  );
+}
+
+function nextDate(r: RecurringRule): string | null {
+  // Two years ahead always contains the next yearly date, even if this year's is already covered.
+  const from = [todayISO(), r.startDate, r.postFrom].sort()[2];
+  return pendingDates(r, from, addDays(from, 800))[0] ?? null;
+}
+
+/** The next date a rule would add if saved now; for showing in the form before saving. */
+export function previewNext(
+  draft: Pick<RecurringRule, 'startDate' | 'frequency' | 'endDate' | 'paused'>,
+  id = 'new',
+): string | null {
+  return nextDate({ ...draft, id, postFrom: todayISO() } as RecurringRule);
+}
+
+/**
+ * Automatic entries are stamped in January 1970 (scaled from the rule's own timestamp, so a newer
+ * version of a rule beats an older one). Any edit or delete a person makes is therefore always newer,
+ * even when another device adds the same entry days later.
+ */
+const autoStamp = (rule: RecurringRule) => new Date(Math.floor(Date.parse(rule.updatedAt) / 1000)).toISOString();
+
+function buildEntry(r: RecurringRule, date: string): Transaction {
+  const cat = data.categories.get(r.categoryId);
+  // The category may have been deleted on another device; fall back to "Other" if it still exists.
+  const other = r.type === 'debit' ? 'exp-other' : 'inc-other';
+  const fallback = data.categories.get(other);
+  const categoryId = (!cat || !isLiveCat(cat)) && fallback && isLiveCat(fallback) ? other : r.categoryId;
+  return {
+    id: occurrenceId(r.id, date, r.frequency),
+    name: r.name,
+    amount: r.amount,
+    type: r.type,
+    categoryId,
+    date,
+    paymentMethod: r.paymentMethod,
+    necessity: r.necessity,
+    notes: r.notes,
+    tags: r.tags,
+    createdAt: `${date}T00:00:00.000Z`,
+    updatedAt: autoStamp(r),
+  };
+}
+
+/** Adds due entries to memory without saving; callers commit. */
+function addDue(rules: RecurringRule[]): Transaction[] {
+  const today = todayISO();
+  const posted: Transaction[] = [];
+  for (const r of rules) {
+    for (const date of pendingDates(r, r.postFrom, today)) {
+      const t = buildEntry(r, date);
+      // Re-check: two dates can share a period (e.g. after a hand edit in the repo).
+      if (data.transactions.has(t.id)) continue;
+      data.transactions.set(t.id, t);
+      posted.push(t);
+    }
+  }
+  return posted;
+}
+
+/** Add every recurring entry that is due and not yet added. Returns the new entries. */
+export async function postDue(): Promise<Transaction[]> {
+  const posted = addDue(liveRules());
+  if (posted.length) await commit(true);
+  return posted;
 }
 
 // ---------- public API (async to keep the UI agnostic of where data lives) ----------
@@ -250,6 +351,95 @@ export const api = {
     await commit(true);
   },
 
+  // ----- recurring -----
+
+  async recurring(): Promise<RecurringItem[]> {
+    return liveRules()
+      .map((r) => ({ ...r, nextDate: nextDate(r) }))
+      .sort((a, b) => (a.nextDate ?? '9999').localeCompare(b.nextDate ?? '9999') || a.name.localeCompare(b.name));
+  },
+
+  /** Entries that will be added from tomorrow (or today, if still due) up to `days` ahead, soonest first. */
+  async upcoming(days: number): Promise<{ rule: RecurringRule; date: string }[]> {
+    const today = todayISO();
+    return liveRules()
+      .flatMap((rule) => pendingDates(rule, today, addDays(today, days)).map((date) => ({ rule, date })))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.rule.name.localeCompare(b.rule.name));
+  },
+
+  /** `backfill` also adds entries for dates between the first date and today. */
+  async createRecurring(input: RecurringInput, backfill = false): Promise<{ rule: RecurringRule; posted: Transaction[] }> {
+    const v = validateRule(input);
+    const ts = nowISO();
+    const rule: RecurringRule = {
+      id: newId(),
+      ...v,
+      postFrom: backfill ? v.startDate : todayISO(),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    data.recurring.set(rule.id, rule);
+    const posted = addDue([rule]);
+    await commit(true);
+    return { rule, posted };
+  },
+
+  /** Log a transaction now and repeat it from here on. The transaction counts as the first occurrence. */
+  async createRepeating(input: TransactionInput, frequency: Frequency): Promise<Transaction> {
+    const { date, ...fields } = validateTxn(input);
+    const v = validateRule({ ...fields, startDate: date, frequency, endDate: null, paused: false });
+    const ts = nowISO();
+    const today = todayISO();
+    const rule: RecurringRule = {
+      id: newId(),
+      ...v,
+      postFrom: addDays(date > today ? date : today, 1),
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    const t: Transaction = { id: occurrenceId(rule.id, date, frequency), ...fields, date, createdAt: ts, updatedAt: ts };
+    data.recurring.set(rule.id, rule);
+    data.transactions.set(t.id, t);
+    await commit(true);
+    return t;
+  },
+
+  /** Changes apply to future entries only; ones already added stay as they are. */
+  async updateRecurring(id: string, input: RecurringInput): Promise<{ rule: RecurringRule; posted: Transaction[] }> {
+    const existing = data.recurring.get(id);
+    if (!existing || !isLiveRule(existing)) throw new Error('Recurring transaction not found');
+    const v = validateRule(input);
+    const posted = addDue([existing]); // anything already due is added with the old details first
+    const rescheduled =
+      v.frequency !== existing.frequency ||
+      v.startDate !== existing.startDate ||
+      v.endDate !== existing.endDate ||
+      v.paused !== existing.paused;
+    const rule: RecurringRule = {
+      ...existing,
+      ...v,
+      // A new schedule starts from today, so it never fills in past dates.
+      postFrom: rescheduled ? todayISO() : existing.postFrom,
+      updatedAt: nowISO(),
+    };
+    data.recurring.set(id, rule);
+    posted.push(...addDue([rule]));
+    await commit(true);
+    return { rule, posted };
+  },
+
+  /** Stops future entries. Ones already added stay. */
+  async deleteRecurring(id: string): Promise<void> {
+    if (!data.recurring.has(id)) return;
+    data.recurring.set(id, { id, deleted: true, updatedAt: nowISO() });
+    await commit(true);
+  },
+
+  async restoreRecurring(rule: RecurringRule): Promise<void> {
+    data.recurring.set(rule.id, { ...rule, updatedAt: nowISO() });
+    await commit(true);
+  },
+
   /** Most-used past names, so the entry form can autocomplete and prefill category. */
   async suggestions(): Promise<Suggestion[]> {
     const groups = new Map<string, Suggestion & { last: string }>();
@@ -278,7 +468,11 @@ export const api = {
     const counts = new Map<string, number>();
     for (const t of liveTxns()) counts.set(t.categoryId, (counts.get(t.categoryId) ?? 0) + 1);
     return liveCats()
-      .map((c) => ({ ...c, transactionCount: counts.get(c.id) ?? 0 }))
+      .map((c) => ({
+        ...c,
+        transactionCount: counts.get(c.id) ?? 0,
+        recurringCount: liveRules().filter((r) => r.categoryId === c.id).length,
+      }))
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   },
 
@@ -293,7 +487,7 @@ export const api = {
     const existing = data.categories.get(id);
     if (!existing || !isLiveCat(existing)) throw new Error('Category not found');
     const v = validateCategory(input, id);
-    if (v.kind !== existing.kind && liveTxns().some((t) => t.categoryId === id))
+    if (v.kind !== existing.kind && [...liveTxns(), ...liveRules()].some((t) => t.categoryId === id))
       throw new Error('Cannot change kind of a category that already has transactions');
     const c: Category = { ...existing, ...v, updatedAt: nowISO() };
     delete c.transactionCount;
@@ -302,15 +496,17 @@ export const api = {
     return c;
   },
 
-  /** Delete a category; its transactions move to `reassignTo` (required if any exist). */
+  /** Delete a category; its transactions and recurring rules move to `reassignTo` (required if any exist). */
   async deleteCategory(id: string, reassignTo?: string): Promise<void> {
     const used = liveTxns().filter((t) => t.categoryId === id);
-    if (used.length) {
+    const rules = liveRules().filter((r) => r.categoryId === id);
+    if (used.length || rules.length) {
       const target = reassignTo ? data.categories.get(reassignTo) : undefined;
       if (!target || !isLiveCat(target) || reassignTo === id)
-        throw new Error(`This category has ${used.length} transactions; choose where to move them`);
+        throw new Error('This category is in use; choose where to move its transactions');
       const ts = nowISO();
       for (const t of used) data.transactions.set(t.id, { ...t, categoryId: target.id, updatedAt: ts });
+      for (const r of rules) data.recurring.set(r.id, { ...r, categoryId: target.id, updatedAt: ts });
     }
     data.categories.set(id, { id, deleted: true, updatedAt: nowISO() });
     await commit(true);

@@ -166,6 +166,12 @@ function CategoryRow({
   };
 
   const count = cat.transactionCount ?? 0;
+  const recurring = cat.recurringCount ?? 0;
+  const inUse = count + recurring > 0;
+  const uses = [
+    count && `${count} transaction${count === 1 ? '' : 's'}`,
+    recurring && `${recurring} recurring`,
+  ].filter(Boolean).join(' and ');
   const symbol = new Intl.NumberFormat(undefined, { style: 'currency', currency: getCurrency() })
     .formatToParts(0)
     .find((p) => p.type === 'currency')?.value;
@@ -201,10 +207,10 @@ function CategoryRow({
       </button>
       {deleting && (
         <div className="cat-delete">
-          {count > 0 ? (
+          {inUse ? (
             <>
               <span>
-                Move its {count} transaction{count === 1 ? '' : 's'} to
+                Move its {uses} to
               </span>
               <select value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
                 <option value="">Choose…</option>
@@ -220,7 +226,7 @@ function CategoryRow({
           ) : (
             <span>Delete “{cat.name}”?</span>
           )}
-          <button className="btn danger" disabled={count > 0 && !moveTo} onClick={remove}>
+          <button className="btn danger" disabled={inUse && !moveTo} onClick={remove}>
             Delete
           </button>
           <button className="btn ghost" onClick={() => setDeleting(false)}>

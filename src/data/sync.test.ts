@@ -1,7 +1,7 @@
 // End-to-end sync tests: two simulated devices against an in-memory fake of the GitHub API.
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { TransactionInput } from '../types';
+import type { RecurringInput, TransactionInput } from '../types';
 
 
 // ---------- fake GitHub ----------
@@ -104,7 +104,7 @@ type Device = {
   sync: typeof import('./sync');
 };
 
-async function newDevice(): Promise<Device> {
+async function newDevice(autopost = false): Promise<Device> {
   vi.resetModules();
   // Each simulated device gets its own private storage.
   const m = new Map<string, unknown>();
@@ -117,6 +117,7 @@ async function newDevice(): Promise<Device> {
   const sync = await import('./sync');
   await store.initStore();
   await sync.initSync();
+  if (autopost) (await import('./autopost')).startAutopost();
   return { store, sync };
 }
 
@@ -339,5 +340,177 @@ describe('GitHub sync', () => {
     await a.sync.syncNow();
     expect(a.sync.getSyncStatus()).toMatchObject({ state: 'idle', pending: false });
     expect(gh.files()['transactions/2026-12.json']).toContain('Metro');
+  });
+});
+
+// ---------- recurring transactions ----------
+
+const rule = (over: Partial<RecurringInput> = {}): RecurringInput => ({
+  name: 'Rent',
+  amount: 2200000,
+  type: 'debit',
+  categoryId: 'exp-rent',
+  paymentMethod: 'net_banking',
+  necessity: 'need',
+  notes: '',
+  tags: [],
+  frequency: 'monthly',
+  startDate: '2027-01-02',
+  endDate: null,
+  paused: false,
+  ...over,
+});
+
+const at = (date: string) => vi.setSystemTime(new Date(`${date}T09:00:00`));
+const dates = async (d: Device) => (await d.store.api.transactions({})).map((t) => t.date).sort();
+const nextOf = async (d: Device) => (await d.store.api.recurring())[0].nextDate;
+
+/** Two devices that both know the same rule and add entries automatically. */
+async function pairWithRule(over: Partial<RecurringInput> = {}) {
+  const [a, b] = [await newDevice(true), await newDevice(true)];
+  const { rule: r } = await a.store.api.createRecurring(rule(over));
+  await a.sync.connect('me/ledger-data', 'tok');
+  await b.sync.connect('me/ledger-data', 'tok');
+  return { a, b, r };
+}
+
+describe('recurring transactions', () => {
+  beforeEach(() => at('2026-12-22'));
+
+  it('adds each due entry once, dated on its due day, however late the app is opened', async () => {
+    const a = await newDevice();
+    await a.store.api.createRecurring(rule());
+    expect(await a.store.postDue()).toEqual([]);
+    at('2027-03-10');
+    expect(await a.store.postDue()).toHaveLength(3);
+    expect(await a.store.postDue()).toHaveLength(0);
+    expect(await dates(a)).toEqual(['2027-01-02', '2027-02-02', '2027-03-02']);
+    expect(await nextOf(a)).toBe('2027-04-02');
+  });
+
+  it('uses the last day of short months without drifting', async () => {
+    const a = await newDevice();
+    await a.store.api.createRecurring(rule({ startDate: '2026-12-31' }));
+    at('2027-04-30');
+    await a.store.postDue();
+    expect(await dates(a)).toEqual(['2026-12-31', '2027-01-31', '2027-02-28', '2027-03-31', '2027-04-30']);
+  });
+
+  it('handles weekly, quarterly and yearly (including 29 Feb)', async () => {
+    const { occurrences } = await import('./recurrence');
+    const occ = (startDate: string, frequency: RecurringInput['frequency'], to: string) =>
+      occurrences({ startDate, frequency, endDate: null }, startDate, to);
+    expect(occ('2026-12-28', 'weekly', '2027-01-12')).toEqual(['2026-12-28', '2027-01-04', '2027-01-11']);
+    expect(occ('2026-11-30', 'quarterly', '2027-06-01')).toEqual(['2026-11-30', '2027-02-28', '2027-05-30']);
+    expect(occ('2024-02-29', 'yearly', '2028-12-31')).toEqual(['2024-02-29', '2025-02-28', '2026-02-28', '2027-02-28', '2028-02-29']);
+  });
+
+  it('a past first date adds nothing old unless asked to', async () => {
+    const a = await newDevice();
+    expect((await a.store.api.createRecurring(rule({ startDate: '2026-10-02' }))).posted).toHaveLength(0);
+    expect(await nextOf(a)).toBe('2027-01-02');
+    const back = await a.store.api.createRecurring(rule({ name: 'SIP', startDate: '2026-10-02' }), true);
+    expect(back.posted.map((t) => t.date)).toEqual(['2026-10-02', '2026-11-02', '2026-12-02']);
+  });
+
+  it('"Repeat" on a new transaction counts it as the first occurrence', async () => {
+    const a = await newDevice();
+    await a.store.api.createRepeating(txn({ name: 'Netflix', date: '2026-12-22' }), 'monthly');
+    await a.store.postDue();
+    expect(await dates(a)).toEqual(['2026-12-22']);
+    expect(await nextOf(a)).toBe('2027-01-22');
+  });
+
+  it('two devices adding the same entry independently end up with one', async () => {
+    const { a, b } = await pairWithRule();
+    at('2027-01-05');
+    await a.store.postDue();
+    await b.store.postDue();
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    for (const d of [a, b]) expect(await dates(d)).toEqual(['2027-01-02']);
+    expect(JSON.parse(gh.files()['transactions/2027-01.json']).transactions).toHaveLength(1);
+  });
+
+  it('syncing adds what is due and uploads it in the same go', async () => {
+    const { a } = await pairWithRule();
+    at('2027-01-05');
+    await a.sync.syncNow();
+    expect(gh.files()['transactions/2027-01.json']).toContain('Rent');
+    expect(a.sync.getSyncStatus()).toMatchObject({ state: 'idle', pending: false });
+  });
+
+  it('an edited or deleted entry is not undone by a device that adds it later', async () => {
+    const { a, b, r } = await pairWithRule();
+    at('2027-01-02');
+    const [jan] = await a.store.postDue();
+    await a.store.api.updateTransaction(jan.id, { ...jan, amount: 2300000 });
+    at('2027-01-20');
+    await b.store.postDue(); // offline until now
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    for (const d of [a, b]) expect((await d.store.api.transactions({}))[0].amount).toBe(2300000);
+
+    await a.store.api.deleteTransaction(jan.id);
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    // Long after ordinary deletion markers are cleaned up, it still must not come back.
+    at('2027-09-01');
+    await a.sync.syncNow();
+    await a.store.api.deleteRecurring(r.id);
+    await a.sync.syncNow();
+    expect(await dates(a)).not.toContain('2027-01-02');
+  });
+
+  it('changing the day mid-month does not charge the same month twice', async () => {
+    const a = await newDevice();
+    const { rule: r } = await a.store.api.createRecurring(rule());
+    at('2027-01-03');
+    await a.store.postDue();
+    await a.store.api.updateRecurring(r.id, rule({ startDate: '2027-01-10', amount: 2400000 }));
+    at('2027-02-11');
+    await a.store.postDue();
+    expect(await dates(a)).toEqual(['2027-01-02', '2027-02-10']);
+    expect((await a.store.api.transactions({})).map((t) => t.amount)).toEqual([2400000, 2200000]);
+  });
+
+  it('pausing skips those months for good, and an end date stops it', async () => {
+    const a = await newDevice();
+    const { rule: r } = await a.store.api.createRecurring(rule());
+    await a.store.api.updateRecurring(r.id, rule({ paused: true }));
+    at('2027-03-15');
+    expect(await a.store.postDue()).toHaveLength(0);
+    expect(await nextOf(a)).toBeNull();
+    await a.store.api.updateRecurring(r.id, rule({ endDate: '2027-04-30' }));
+    at('2027-08-01');
+    await a.store.postDue();
+    expect(await dates(a)).toEqual(['2027-04-02']);
+    // Removing the end date later doesn't fill the gap.
+    await a.store.api.updateRecurring(r.id, rule());
+    expect(await dates(a)).toEqual(['2027-04-02']);
+  });
+
+  it('rule edits and deletes sync, and deleting a category moves its rules', async () => {
+    const { a, b, r } = await pairWithRule();
+    at('2026-12-23');
+    await b.store.api.deleteCategory('exp-rent', 'exp-other');
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect((await a.store.api.recurring())[0].categoryId).toBe('exp-other');
+    at('2026-12-24');
+    await a.store.api.deleteRecurring(r.id);
+    await a.sync.syncNow();
+    at('2027-01-05');
+    await b.sync.syncNow(); // must see the deletion before adding January
+    expect(await b.store.api.recurring()).toEqual([]);
+    expect(await dates(b)).toEqual([]);
+  });
+
+  it('opens data saved before recurring existed, and adds no file until one is needed', async () => {
+    const a = await newDevice();
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(gh.files()['recurring.json']).toBeUndefined();
+    expect(await a.store.api.recurring()).toEqual([]);
   });
 });

@@ -56,6 +56,12 @@ function setStatus(patch: Partial<SyncStatus>) {
   idbSet(STATE_KEY, { lastSyncAt: status.lastSyncAt, pending: status.pending }).catch(() => {});
 }
 
+let settledHook: () => Promise<boolean> = async () => false;
+/** Runs after every sync attempt, whatever its outcome. Return true if it changed local data. */
+export function onSyncSettled(fn: () => Promise<boolean>) {
+  settledHook = fn;
+}
+
 export const getSyncStatus = () => status;
 export function subscribeSync(fn: (s: SyncStatus) => void) {
   listeners.add(fn);
@@ -115,6 +121,7 @@ export function syncNow(): Promise<void> {
       do {
         rerun = false;
         await runSync();
+        if (await settledHook()) rerun = true;
       } while (rerun);
     } finally {
       running = null;

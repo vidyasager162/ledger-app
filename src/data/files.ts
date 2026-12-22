@@ -2,20 +2,23 @@
 //
 //   categories.json            all categories
 //   settings.json              currency etc.
+//   recurring.json             recurring rules (only once there is one)
 //   transactions/2026-12.json  one file per month, one transaction per line
 //
 // Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
 // tombstones so they propagate. A record missing from a file never means "deleted".
 
-import type { StoredCategory, StoredSettings, StoredTxn } from '../types';
+import { FREQUENCIES, type StoredCategory, type StoredRule, type StoredSettings, type StoredTxn } from '../types';
+import { isRealDate, isRecurringTxnId } from './recurrence';
 import type { LedgerData } from './store';
 
 export const CATEGORIES_PATH = 'categories.json';
 export const SETTINGS_PATH = 'settings.json';
+export const RECURRING_PATH = 'recurring.json';
 export const monthPath = (month: string) => `transactions/${month}.json`;
 const MONTH_PATH_RE = /^transactions\/(\d{4}-\d{2})\.json$/;
 
-export const isLedgerPath = (p: string) => p === CATEGORIES_PATH || p === SETTINGS_PATH || MONTH_PATH_RE.test(p);
+export const isLedgerPath = (p: string) => p === CATEGORIES_PATH || p === SETTINGS_PATH || p === RECURRING_PATH || MONTH_PATH_RE.test(p);
 
 /** Tombstones older than this are dropped; every device will have synced long before. */
 const TOMBSTONE_TTL_MS = 180 * 24 * 3600 * 1000;
@@ -45,6 +48,28 @@ function categoryLine(c: StoredCategory) {
   return JSON.stringify({ id: c.id, name: c.name, kind: c.kind, monthlyBudget: c.monthlyBudget, updatedAt: c.updatedAt });
 }
 
+function ruleLine(r: StoredRule) {
+  if ('deleted' in r) return JSON.stringify({ id: r.id, deleted: true, updatedAt: r.updatedAt });
+  return JSON.stringify({
+    id: r.id,
+    name: r.name,
+    amount: r.amount,
+    type: r.type,
+    frequency: r.frequency,
+    startDate: r.startDate,
+    endDate: r.endDate,
+    paused: r.paused,
+    postFrom: r.postFrom,
+    categoryId: r.categoryId,
+    paymentMethod: r.paymentMethod,
+    necessity: r.necessity,
+    tags: r.tags,
+    notes: r.notes,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
+  });
+}
+
 const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
 
 function serializeMonth(month: string, records: StoredTxn[]) {
@@ -62,6 +87,11 @@ function serializeCategories(records: StoredCategory[]) {
   return `{\n  "format": "ledger/categories@1",\n  "categories": ${listBlock(sorted.map(categoryLine))}\n}\n`;
 }
 
+function serializeRules(records: StoredRule[]) {
+  const sorted = [...records].sort((a, b) => a.id.localeCompare(b.id));
+  return `{\n  "format": "ledger/recurring@1",\n  "recurring": ${listBlock(sorted.map(ruleLine))}\n}\n`;
+}
+
 function serializeSettings(s: StoredSettings) {
   return JSON.stringify({ format: 'ledger/settings@1', currency: s.currency, updatedAt: s.updatedAt }, null, 2) + '\n';
 }
@@ -74,6 +104,8 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
   const files = new Map<string, string>();
   files.set(CATEGORIES_PATH, serializeCategories([...data.categories.values()]));
   files.set(SETTINGS_PATH, serializeSettings(data.settings));
+  if (data.recurring.size || existingPaths.includes(RECURRING_PATH))
+    files.set(RECURRING_PATH, serializeRules([...data.recurring.values()]));
   const byMonth = new Map<string, StoredTxn[]>();
   for (const p of existingPaths) {
     const m = p.match(MONTH_PATH_RE);
@@ -93,6 +125,7 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
 export type ParsedFile =
   | { kind: 'transactions'; records: StoredTxn[] }
   | { kind: 'categories'; records: StoredCategory[] }
+  | { kind: 'recurring'; records: StoredRule[] }
   | { kind: 'settings'; settings: StoredSettings };
 
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -127,6 +160,23 @@ function validCategory(r: any): StoredCategory | null {
   return { id: r.id, name: r.name, kind: r.kind, monthlyBudget: budget, updatedAt: r.updatedAt };
 }
 
+function validRule(r: any): StoredRule | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!FREQUENCIES.includes(r.frequency) || !str(r.startDate) || !isRealDate(r.startDate)) return null;
+  const base = validTxn({ ...r, date: r.startDate });
+  if (!base || 'deleted' in base) return null;
+  const { date: startDate, ...rest } = base;
+  return {
+    ...rest,
+    frequency: r.frequency,
+    startDate,
+    endDate: str(r.endDate) && isRealDate(r.endDate) ? r.endDate : null,
+    paused: r.paused === true,
+    postFrom: str(r.postFrom) && isRealDate(r.postFrom) ? r.postFrom : startDate,
+  };
+}
+
 /** Returns null if the file can't be understood; the caller must then leave it untouched. */
 export function parseFile(path: string, text: string): ParsedFile | null {
   let json: any;
@@ -138,6 +188,10 @@ export function parseFile(path: string, text: string): ParsedFile | null {
   if (path === CATEGORIES_PATH) {
     if (!Array.isArray(json?.categories)) return null;
     return { kind: 'categories', records: json.categories.map(validCategory).filter(Boolean) };
+  }
+  if (path === RECURRING_PATH) {
+    if (!Array.isArray(json?.recurring)) return null;
+    return { kind: 'recurring', records: json.recurring.map(validRule).filter(Boolean) };
   }
   if (path === SETTINGS_PATH) {
     if (!str(json?.currency) || !str(json?.updatedAt)) return null;
@@ -169,7 +223,7 @@ export function mergeInto(data: LedgerData, file: ParsedFile): boolean {
     }
     return changed;
   }
-  const map = (file.kind === 'transactions' ? data.transactions : data.categories) as Map<string, { updatedAt: string }>;
+  const map = data[file.kind] as Map<string, { updatedAt: string }>;
   for (const remote of file.records) {
     const local = map.get(remote.id);
     if (!local || newer(local, remote) === remote) {
@@ -185,8 +239,10 @@ export function mergeInto(data: LedgerData, file: ParsedFile): boolean {
 /** Drop tombstones every device has had ample time to see. Returns true if anything was removed. */
 export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
   let changed = false;
-  for (const map of [data.transactions, data.categories] as Map<string, { deleted?: true; updatedAt: string }>[]) {
+  for (const map of [data.transactions, data.categories, data.recurring] as Map<string, { deleted?: true; updatedAt: string }>[]) {
     for (const [id, r] of map) {
+      // A deleted recurring entry keeps its tombstone for good: it's what stops the rule re-adding it.
+      if (isRecurringTxnId(id)) continue;
       if (r.deleted && now - Date.parse(r.updatedAt) > TOMBSTONE_TTL_MS) {
         map.delete(id);
         changed = true;
@@ -205,6 +261,7 @@ The app keeps its own copy on each device and commits here whenever something ch
 
 - \`categories.json\`: expense and income categories, with optional monthly budgets
 - \`settings.json\`: display currency
+- \`recurring.json\`: recurring transactions (rent, subscriptions, salary) and their schedules
 - \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
 
 ## Conventions

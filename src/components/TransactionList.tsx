@@ -10,6 +10,7 @@ import {
 import { api } from '../api';
 import { dayLabel, money } from '../format';
 import { exportCsv } from '../download';
+import { isRecurringTxnId } from '../data/recurrence';
 
 interface Props {
   month: string;
@@ -186,6 +187,11 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
                       <span className="txn-name">{t.name}</span>
                       <span className="txn-meta">
                         {catName.get(t.categoryId) ?? 'Unknown'} · {PAYMENT_METHOD_LABELS[t.paymentMethod]}
+                        {isRecurringTxnId(t.id) && (
+                          <span title="Recurring" role="img" aria-label="Recurring">
+                            ↻
+                          </span>
+                        )}
                         {t.necessity && <span className={`pill ${t.necessity}`}>{t.necessity}</span>}
                         {t.tags.map((tag) => (
                           <span key={tag} className="tag">

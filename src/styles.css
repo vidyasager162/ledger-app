@@ -555,3 +555,15 @@ code { font: 0.9em ui-monospace, monospace; background: var(--surface-2); paddin
   .topbar .sync-badge { padding: 0; width: 28px; height: 28px; justify-content: center; }
   .sync-form .btn { align-self: stretch; padding: 12px; }
 }
+
+/* ---------- recurring ---------- */
+.rec-tiles { grid-template-columns: 1fr 1fr; margin-bottom: 12px; }
+.rec-note { margin: 0 4px 12px; }
+.txn-list + .rec-note { margin-top: 10px; }
+.rec-hint { margin: 0; }
+.rec-next { color: var(--text); }
+.txn.inactive .txn-main, .txn.inactive .txn-amount { opacity: 0.6; }
+.modal .check { align-items: flex-start; line-height: 1.4; }
+.modal .check input { margin-top: 3px; flex-shrink: 0; }
+.upcoming-total { margin: 0 0 8px; }
+.upcoming-total strong { color: var(--text); }

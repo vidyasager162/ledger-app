@@ -3,6 +3,7 @@ import { PAYMENT_METHOD_LABELS, type MonthSummary } from '../types';
 import { api } from '../api';
 import { currentMonth, money } from '../format';
 import { DailySpendChart } from './DailySpendChart';
+import { UpcomingCard } from './UpcomingCard';
 
 interface Props {
   month: string;
@@ -10,9 +11,10 @@ interface Props {
   onAdd: () => void;
   onSeeCategory: () => void;
   onManageBudgets: () => void;
+  onManageRecurring: () => void;
 }
 
-export function Dashboard({ month, version, onAdd, onManageBudgets }: Props) {
+export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecurring }: Props) {
   const [s, setS] = useState<MonthSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -42,8 +44,11 @@ export function Dashboard({ month, version, onAdd, onManageBudgets }: Props) {
   const spent = s.byCategory.filter((c) => c.amount > 0);
   const maxCat = Math.max(1, ...spent.map((c) => c.amount));
 
+  const upcoming = isCurrent && <UpcomingCard version={version} onManage={onManageRecurring} />;
+
   if (s.transactionCount === 0) {
     return (
+      <div className="dash">
       <div className="empty big">
         <h2>No transactions in this month yet</h2>
         <p>Log spends as they happen — it takes a few seconds and keeps you honest about where the money goes.</p>
@@ -53,6 +58,8 @@ export function Dashboard({ month, version, onAdd, onManageBudgets }: Props) {
         <p className="muted small">
           Tip: press <kbd>N</kbd> anywhere to add one.
         </p>
+      </div>
+      {upcoming}
       </div>
     );
   }
@@ -99,6 +106,7 @@ export function Dashboard({ month, version, onAdd, onManageBudgets }: Props) {
       </div>
 
       <div className="grid-2">
+        {upcoming}
         <div className="card">
           <div className="card-head">
             <h3>Budgets</h3>

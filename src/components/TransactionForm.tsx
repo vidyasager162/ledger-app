@@ -1,14 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  FREQUENCIES,
+  FREQUENCY_LABELS,
   PAYMENT_METHODS,
   PAYMENT_METHOD_LABELS,
   type Category,
+  type Frequency,
   type Necessity,
   type PaymentMethod,
   type Transaction,
   type TxnType,
 } from '../types';
 import { api, type Suggestion } from '../api';
+import { describeSchedule, isRecurringTxnId } from '../data/recurrence';
 import { money, parseAmount, todayISO } from '../format';
 
 interface Props {
@@ -41,6 +45,7 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
   const [tagsText, setTagsText] = useState(initial?.tags.join(', ') ?? '');
   const [notes, setNotes] = useState(initial?.notes ?? '');
   const [showMore, setShowMore] = useState(Boolean(initial?.notes || initial?.tags.length));
+  const [repeat, setRepeat] = useState<Frequency | ''>('');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
@@ -115,7 +120,9 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
 
     setSaving(true);
     try {
-      const saved = initial ? await api.updateTransaction(initial.id, payload) : await api.createTransaction(payload);
+      const saved = initial ? await api.updateTransaction(initial.id, payload) : repeat
+          ? await api.createRepeating(payload, repeat)
+          : await api.createTransaction(payload);
       try {
         localStorage.setItem(LAST_METHOD_KEY, method);
       } catch {
@@ -128,6 +135,7 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
         setNotes('');
         setTagsText('');
         setNecessity(null);
+        setRepeat('');
         categoryTouched.current = false;
         api.suggestions().then(setSuggestions).catch(() => {});
         amountRef.current?.focus();
@@ -283,6 +291,25 @@ export function TransactionForm({ initial, categories, onClose, onSaved, onDelet
               ))}
             </div>
           </fieldset>
+        )}
+
+        {initial ? (
+          isRecurringTxnId(initial.id) && (
+            <p className="muted small rec-hint">↻ Part of a recurring transaction. Changes here affect only this entry.</p>
+          )
+        ) : (
+          <label className="field">
+            <span>Repeat</span>
+            <select value={repeat} onChange={(e) => setRepeat(e.target.value as Frequency | '')}>
+              <option value="">Doesn’t repeat</option>
+              {FREQUENCIES.map((f) => (
+                <option key={f} value={f}>
+                  {FREQUENCY_LABELS[f]}
+                </option>
+              ))}
+            </select>
+            {repeat && date && <small className="hint">{describeSchedule(date, repeat)}, starting after today</small>}
+          </label>
         )}
 
         {showMore ? (

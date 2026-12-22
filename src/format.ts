@@ -75,3 +75,17 @@ export function dayLabel(date: string) {
   if (dt.toDateString() === yest.toDateString()) return 'Yesterday';
   return dt.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
 }
+
+/** For dates ahead: "today", "tomorrow", "2 Jan", or "2 Jan 2028" when it's far off. */
+export function futureLabel(date: string) {
+  const [y, m, d] = date.split('-').map(Number);
+  const [ty, tm, td] = todayISO().split('-').map(Number);
+  const days = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(ty, tm - 1, td)) / 86_400_000);
+  if (days === 0) return 'today';
+  if (days === 1) return 'tomorrow';
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    ...(days > 300 ? { year: 'numeric' as const } : {}),
+  });
+}

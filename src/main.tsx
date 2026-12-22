@@ -3,11 +3,13 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { initStore } from './data/store';
 import { initSync } from './data/sync';
+import { startAutopost } from './data/autopost';
 import './styles.css';
 
 async function start() {
   await initStore();
   await initSync();
+  startAutopost();
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <App />

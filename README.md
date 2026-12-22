@@ -12,6 +12,7 @@ Phone / laptop browser
   Private repo "ledger-data"
     ├─ categories.json
     ├─ settings.json
+    ├─ recurring.json               ← schedules for rent, subscriptions, salary
     └─ transactions/2026-12.json   ← one file per month, one transaction per line
 ```
 
@@ -54,6 +55,15 @@ The app refuses public repositories. The token is stored only on that device; re
 
 See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/sync.ts](src/data/sync.ts) for the engine.
 
+## How recurring transactions work
+
+- A rule repeats weekly, monthly, every 3 months or yearly from a first date, with an optional end date and a pause switch. Dates like the 31st fall on the last day of shorter months.
+- There is no server, so due entries are added when the app is open, dated on the day they were due. With sync on, this happens after a sync attempt so changes from other devices are seen first.
+- Each entry's id is `rec:<rule>:<period>`, identical on every device, so a rule adds at most one entry per week, month or year.
+- Automatic entries carry a 1970 `updatedAt`, so any edit or delete made by a person always wins.
+- Deletion markers for these entries are never cleaned up; they stop the rule adding the entry again.
+- Rule changes affect future entries only, and rescheduling or resuming never fills in past dates.
+
 ## Transaction model
 
 | Field | Notes |
@@ -73,14 +83,14 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 ## Layout
 
 ```
-src/data/     store.ts (on-device data + all queries), sync.ts, files.ts, github.ts, idb.ts
+src/data/     store.ts (on-device data + all queries), recurrence.ts (schedule maths), autopost.ts,
+              sync.ts, files.ts, github.ts, idb.ts
 src/          React UI (Vite)
 public/       icons, manifest, service worker (offline)
 ```
 
 ## Roadmap ideas
 
-- Recurring transactions (rent, subscriptions)
 - Accounts and balances, transfers
 - Month-over-month trends
 - AI monthly report: a GitHub Actions workflow in the data repo sends the month to Claude and commits `reports/YYYY-MM.md`

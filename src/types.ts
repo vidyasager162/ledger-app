@@ -39,6 +39,7 @@ export interface Category {
   updatedAt: string;
   /** Computed, never stored. */
   transactionCount?: number;
+  recurringCount?: number;
 }
 
 export type CategoryInput = Pick<Category, 'name' | 'kind' | 'monthlyBudget'>;
@@ -62,6 +63,32 @@ export interface Transaction {
 
 export type TransactionInput = Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>;
 
+export const FREQUENCIES = ['weekly', 'monthly', 'quarterly', 'yearly'] as const;
+export type Frequency = (typeof FREQUENCIES)[number];
+
+export const FREQUENCY_LABELS: Record<Frequency, string> = {
+  weekly: 'Weekly',
+  monthly: 'Monthly',
+  quarterly: 'Every 3 months',
+  yearly: 'Yearly',
+};
+
+/** A template that adds a transaction on a schedule. */
+export interface RecurringRule extends Omit<Transaction, 'date'> {
+  frequency: Frequency;
+  /** Anchor: every occurrence is counted from this date. */
+  startDate: string;
+  /** Last day an entry may be added; null = no end. */
+  endDate: string | null;
+  paused: boolean;
+  /** Nothing dated before this is ever added automatically. */
+  postFrom: string;
+}
+
+export type RecurringInput = Omit<RecurringRule, 'id' | 'createdAt' | 'updatedAt' | 'postFrom'>;
+/** A rule plus its next date (null when paused or ended). */
+export type RecurringItem = RecurringRule & { nextDate: string | null };
+
 /**
  * A deleted record is kept as a small "tombstone" so the deletion reaches every
  * device on sync instead of the record being resurrected from another copy.
@@ -79,6 +106,7 @@ export interface CategoryTombstone {
 }
 export type StoredTxn = Transaction | TxnTombstone;
 export type StoredCategory = Category | CategoryTombstone;
+export type StoredRule = RecurringRule | CategoryTombstone;
 
 export interface Settings {
   currency: string;

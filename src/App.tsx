@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
-import type { Category, Transaction } from './types';
+import type { Category, RecurringItem, Transaction } from './types';
 import { api } from './api';
-import { currentMonth, monthLabel, setCurrency, shiftMonth } from './format';
+import { currentMonth, money, monthLabel, setCurrency, shiftMonth } from './format';
 import { Dashboard } from './components/Dashboard';
 import { TransactionList } from './components/TransactionList';
 import { TransactionForm } from './components/TransactionForm';
@@ -9,11 +9,15 @@ import { CategoriesView } from './components/CategoriesView';
 import { Toast, type ToastMsg } from './components/Toast';
 import { SyncBadge } from './components/SyncBadge';
 import { subscribe } from './data/store';
+import { onAutoPosted } from './data/autopost';
+import { RecurringView } from './components/RecurringView';
+import { RecurringForm } from './components/RecurringForm';
 
-type Tab = 'dashboard' | 'transactions' | 'categories';
+type Tab = 'dashboard' | 'transactions' | 'recurring' | 'categories';
 const ICONS: Record<Tab, ReactElement> = {
   dashboard: <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />,
   transactions: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
+  recurring: <path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" />,
   categories: (
     <>
       <circle cx="12" cy="12" r="3" />
@@ -25,8 +29,16 @@ const ICONS: Record<Tab, ReactElement> = {
 const TABS: { id: Tab; label: string; short: string }[] = [
   { id: 'dashboard', label: 'Overview', short: 'Overview' },
   { id: 'transactions', label: 'Transactions', short: 'Transactions' },
+  { id: 'recurring', label: 'Recurring', short: 'Recurring' },
   { id: 'categories', label: 'Budgets & settings', short: 'Settings' },
 ];
+
+/** "Rent (₹22,000)", or "3 recurring: Rent, Netflix, SIP". */
+function describePosted(posted: Transaction[]) {
+  if (posted.length === 1) return `${posted[0].name} (${money(posted[0].amount)})`;
+  const names = [...new Set(posted.map((t) => t.name))];
+  return `${posted.length} recurring: ${names.slice(0, 3).join(', ')}${names.length > 3 ? '…' : ''}`;
+}
 
 export function App() {
   const [tab, setTab] = useState<Tab>(() => {
@@ -41,6 +53,7 @@ export function App() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [currency, setCur] = useState('INR');
   const [editing, setEditing] = useState<Transaction | 'new' | null>(null);
+  const [editingRule, setEditingRule] = useState<RecurringItem | 'new' | null>(null);
   const [version, setVersion] = useState(0); // bump to make views refetch
   const [toast, setToast] = useState<ToastMsg | null>(null);
 
@@ -77,20 +90,26 @@ export function App() {
     }
   }, [tab]);
 
+  useEffect(() => onAutoPosted((posted) => setToast({ text: `Added ${describePosted(posted)}` })), []);
+
+  // The add button does the obvious thing for the tab you're on.
+  const add = useCallback(() => (tab === 'recurring' ? setEditingRule('new') : setEditing('new')), [tab]);
+  const addLabel = tab === 'recurring' ? 'Add recurring transaction' : 'Add transaction';
+
   // "n" anywhere (outside inputs) opens a new entry — the fastest path to logging a spend.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (editing || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (editing || editingRule || e.ctrlKey || e.metaKey || e.altKey) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return;
       if (e.key === 'n') {
         e.preventDefault();
-        setEditing('new');
+        add();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing]);
+  }, [editing, editingRule, add]);
 
   const onSaved = (t: Transaction, isNew: boolean) => {
     setToast({ text: isNew ? `Added “${t.name}”` : `Updated “${t.name}”` });
@@ -121,7 +140,7 @@ export function App() {
         </div>
         <SyncBadge onOpen={() => setTab('categories')} />
 
-        {tab !== 'categories' && (
+        {(tab === 'dashboard' || tab === 'transactions') && (
           <div className="month-switch" role="group" aria-label="Month">
             <button className="icon-btn" onClick={() => setMonth((m) => shiftMonth(m, -1))} aria-label="Previous month">
               ‹
@@ -144,8 +163,8 @@ export function App() {
           </div>
         )}
 
-        <button className="btn primary add-btn" onClick={() => setEditing('new')} title="Add transaction (N)">
-          <span aria-hidden>＋</span> Add <span className="hide-sm">transaction</span>
+        <button className="btn primary add-btn" onClick={add} title={`${addLabel} (N)`}>
+          <span aria-hidden>＋</span> Add <span className="hide-sm">{tab === 'recurring' ? 'recurring' : 'transaction'}</span>
         </button>
       </header>
 
@@ -171,6 +190,7 @@ export function App() {
             onAdd={() => setEditing('new')}
             onSeeCategory={() => setTab('transactions')}
             onManageBudgets={() => setTab('categories')}
+            onManageRecurring={() => setTab('recurring')}
           />
         )}
         {tab === 'transactions' && (
@@ -182,6 +202,9 @@ export function App() {
             onDelete={onDeleted}
             onAdd={() => setEditing('new')}
           />
+        )}
+        {tab === 'recurring' && (
+          <RecurringView version={version} categories={categories} onEdit={setEditingRule} onAdd={add} />
         )}
         {tab === 'categories' && (
           <CategoriesView
@@ -218,7 +241,7 @@ export function App() {
         ))}
       </nav>
 
-      <button className="fab" onClick={() => setEditing('new')} aria-label="Add transaction">
+      <button className="fab" onClick={add} aria-label={addLabel}>
         <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden>
           <path d="M12 5v14M5 12h14" />
         </svg>
@@ -233,6 +256,28 @@ export function App() {
           onDelete={(t) => {
             setEditing(null);
             onDeleted(t);
+          }}
+        />
+      )}
+
+      {editingRule && (
+        <RecurringForm
+          initial={editingRule === 'new' ? null : editingRule}
+          categories={categories}
+          onClose={() => setEditingRule(null)}
+          onSaved={(name, isNew, posted) =>
+            setToast({
+              text: posted.length ? `Saved. Added ${describePosted(posted)}` : `${isNew ? 'Added' : 'Updated'} “${name}”`,
+            })
+          }
+          onDelete={async (r) => {
+            setEditingRule(null);
+            await api.deleteRecurring(r.id);
+            const { nextDate: _next, ...rule } = r;
+            setToast({
+              text: `Stopped “${r.name}”. Past entries stay.`,
+              action: { label: 'Undo', run: () => api.restoreRecurring(rule) },
+            });
           }}
         />
       )}
