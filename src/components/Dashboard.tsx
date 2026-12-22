@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { PAYMENT_METHOD_LABELS, type MonthSummary } from '../types';
+import { PAYMENT_METHOD_LABELS, type MonthSummary, type NetWorth } from '../types';
 import { api } from '../api';
-import { currentMonth, money } from '../format';
+import { currentMonth, dateLabel, money, monthLabel, shiftMonth, signedMoney } from '../format';
 import { DailySpendChart } from './DailySpendChart';
 import { UpcomingCard } from './UpcomingCard';
 
@@ -12,14 +12,18 @@ interface Props {
   onSeeCategory: () => void;
   onManageBudgets: () => void;
   onManageRecurring: () => void;
+  onAddIncome: (month: string) => void;
+  onNetWorth: () => void;
 }
 
-export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecurring }: Props) {
+export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecurring, onAddIncome, onNetWorth }: Props) {
   const [s, setS] = useState<MonthSummary | null>(null);
+  const [nw, setNw] = useState<NetWorth | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let live = true;
+    api.netWorth().then((r) => live && setNw(r));
     api
       .summary(month)
       .then((r) => live && (setS(r), setError(null)))
@@ -36,7 +40,6 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
   const dayOfMonth = isCurrent ? new Date().getDate() : s.daily.length;
   const avgPerDay = dayOfMonth ? s.totalDebit / dayOfMonth : 0;
   const projected = isCurrent ? Math.round(avgPerDay * s.daily.length) : null;
-  const savingsRate = s.totalCredit > 0 ? (s.net / s.totalCredit) * 100 : null;
   const delta = s.previousMonthDebit > 0 ? ((s.totalDebit - s.previousMonthDebit) / s.previousMonthDebit) * 100 : null;
 
   const budgeted = s.byCategory.filter((c) => c.budget);
@@ -44,11 +47,18 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
   const spent = s.byCategory.filter((c) => c.amount > 0);
   const maxCat = Math.max(1, ...spent.map((c) => c.amount));
 
+  const nwIndex = nw?.history.findIndex((p) => p.month === month) ?? -1;
+  const nwNow = nw?.history[nwIndex];
+  const nwBefore = nw?.history[nwIndex - 1];
+  const nwChange = nwNow && nwBefore ? nwNow.total - nwBefore.total : null;
+
+  const working = <WorkingCard s={s} isCurrent={isCurrent} onAddIncome={onAddIncome} />;
   const upcoming = isCurrent && <UpcomingCard version={version} onManage={onManageRecurring} />;
 
   if (s.transactionCount === 0) {
     return (
       <div className="dash">
+      {working}
       <div className="empty big">
         <h2>No transactions in this month yet</h2>
         <p>Log spends as they happen — it takes a few seconds and keeps you honest about where the money goes.</p>
@@ -66,6 +76,7 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
 
   return (
     <div className="dash">
+      {working}
       <div className="tiles">
         <Tile label="Spent" value={money(s.totalDebit)}>
           {delta !== null ? (
@@ -76,23 +87,27 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
             <span className="muted">no data for last month</span>
           )}
         </Tile>
-        <Tile label="Income" value={money(s.totalCredit)}>
-          <span className="muted">{s.transactionCount} transactions</span>
+        <Tile label="Income received" value={money(s.totalCredit)}>
+          <span className="muted">for {monthLabel(shiftMonth(month, 1))}</span>
         </Tile>
-        <Tile label="Net" value={(s.net < 0 ? '−' : '+') + money(Math.abs(s.net))}>
-          {savingsRate !== null ? (
-            <span className="muted">
-              {savingsRate >= 0 ? `saved ${savingsRate.toFixed(0)}% of income` : 'spent more than earned'}
-            </span>
-          ) : (
-            <span className="muted">no income logged</span>
-          )}
-        </Tile>
-        <Tile label={isCurrent ? 'Daily average' : 'Daily average'} value={money(Math.round(avgPerDay), { short: true })}>
+        <Tile label="Daily average" value={money(Math.round(avgPerDay), { short: true })}>
           {projected !== null ? (
             <span className="muted">on pace for {money(projected, { short: true })} this month</span>
           ) : (
             <span className="muted">over {s.daily.length} days</span>
+          )}
+        </Tile>
+        <Tile label="Net worth" value={nwNow ? signedMoney(nwNow.total) : '–'}>
+          {nwChange ? (
+            <span className={nwChange < 0 ? 'delta up' : 'delta down'}>
+              {nwChange > 0 ? '▲' : '▼'} {money(Math.abs(nwChange), { short: true })} this month
+            </span>
+          ) : nw?.accounts.length ? (
+            <span className="muted">{nw.lastUpdated ? `updated ${dateLabel(nw.lastUpdated)}` : 'no balances yet'}</span>
+          ) : (
+            <button className="link-btn" onClick={onNetWorth}>
+              Set it up
+            </button>
           )}
         </Tile>
       </div>
@@ -206,6 +221,64 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
           )}
         </div>
       </div>
+    </div>
+  );
+}
+
+/** Last month's income is what this month runs on. */
+function WorkingCard({ s, isCurrent, onAddIncome }: { s: MonthSummary; isCurrent: boolean; onAddIncome: (month: string) => void }) {
+  const from = shiftMonth(s.month, -1);
+  if (!s.workingAmount) {
+    return (
+      <div className="card">
+        <div className="card-head">
+          <h3>To spend in {monthLabel(s.month)}</h3>
+        </div>
+        <p className="muted work-note">
+          This comes from {monthLabel(from)}’s income, and none is recorded yet.
+        </p>
+        <button className="btn" onClick={() => onAddIncome(from)}>
+          Add {monthLabel(from)}’s income
+        </button>
+      </div>
+    );
+  }
+  const pct = (s.totalDebit / s.workingAmount) * 100;
+  const status = pct > 100 ? 'critical' : pct >= 80 ? 'warning' : 'good';
+  const daysLeft = s.daily.length - new Date().getDate() + 1;
+  const free = s.left - s.stillDue;
+  return (
+    <div className="card">
+      <div className="tile-label">
+        {s.left < 0 ? 'Overspent in' : isCurrent ? 'Left to spend in' : 'Left over from'} {monthLabel(s.month)}
+      </div>
+      <div className={s.left < 0 ? 'hero-value over' : 'hero-value'}>{money(Math.abs(s.left))}</div>
+      <div
+        className="hbar-track"
+        role="progressbar"
+        aria-label="Share of last month's income spent"
+        aria-valuenow={Math.round(pct)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div className={`hbar-fill status-${status}`} style={{ width: `${Math.min(pct, 100)}%` }} />
+      </div>
+      <p className="muted small work-note">
+        {money(s.totalDebit)} spent ({pct.toFixed(0)}%) of {money(s.workingAmount)}, your {monthLabel(from)} income
+      </p>
+      {isCurrent && s.left >= 0 && (
+        <p className="small work-note">
+          {s.stillDue > 0 && `${money(s.stillDue)} of recurring spending is still due. `}
+          {free >= 0 ? (
+            <>
+              That leaves about <strong>{money(Math.floor(free / daysLeft / 100) * 100)} a day</strong>{' '}
+              {daysLeft === 1 ? 'for today.' : `for ${daysLeft} days, including today.`}
+            </>
+          ) : (
+            <>That’s {money(-free)} more than you have left.</>
+          )}
+        </p>
+      )}
     </div>
   );
 }

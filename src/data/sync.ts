@@ -17,7 +17,11 @@ export interface SyncConfig extends RepoRef {
   branch: string;
 }
 
+/** Raise this when the app starts syncing a new file, so devices look for it even if the repo hasn't changed. */
+const CACHE_VERSION = 2;
+
 interface SyncCache {
+  version?: number;
   headSha: string | null;
   files: Record<string, { sha: string; content: string }>;
 }
@@ -74,6 +78,7 @@ export const getSyncConfig = () => (config ? { owner: config.owner, repo: config
 export async function initSync() {
   config = (await idbGet<SyncConfig>(CONFIG_KEY)) ?? null;
   cache = (await idbGet<SyncCache>(CACHE_KEY)) ?? { headSha: null, files: {} };
+  if (cache.version !== CACHE_VERSION) cache.headSha = null;
   const saved = await idbGet<{ lastSyncAt: string | null; pending: boolean }>(STATE_KEY);
   status = {
     ...status,
@@ -229,7 +234,7 @@ async function syncRound(cfg: SyncConfig): Promise<boolean> {
     }
   }
 
-  cache = { headSha: newHead, files: remote };
+  cache = { version: CACHE_VERSION, headSha: newHead, files: remote };
   await idbSet(CACHE_KEY, cache);
   const editedDuringSync = localVersion !== versionAtStart;
   setStatus({ pending: editedDuringSync, skippedFiles: skipped });

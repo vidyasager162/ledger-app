@@ -2,19 +2,26 @@
 // instant and works offline; sync.ts mirrors this data to GitHub in the background.
 
 import {
+  ACCOUNT_KINDS,
   FREQUENCIES,
   PAYMENT_METHODS,
+  type Account,
+  type AccountInput,
+  type Balance,
   type Category,
   type CategoryInput,
   type CategorySpend,
   type Frequency,
   type MonthSummary,
   type Necessity,
+  type NetWorth,
   type PaymentMethod,
   type RecurringInput,
   type RecurringItem,
   type RecurringRule,
   type Settings,
+  type StoredAccount,
+  type StoredBalance,
   type StoredCategory,
   type StoredRule,
   type StoredSettings,
@@ -26,12 +33,15 @@ import {
 import { idbGet, idbSet } from './idb';
 import { myShare, normalizeSplit, othersShare, personLabel } from './split';
 import { shiftMonth, todayISO } from '../format';
+import { balanceId, computeNetWorth } from './networth';
 import { addDays, isRealDate, occurrenceId, occurrences } from './recurrence';
 
 export interface LedgerData {
   transactions: Map<string, StoredTxn>;
   categories: Map<string, StoredCategory>;
   recurring: Map<string, StoredRule>;
+  accounts: Map<string, StoredAccount>;
+  balances: Map<string, StoredBalance>;
   settings: StoredSettings;
 }
 
@@ -41,6 +51,9 @@ interface PersistedData {
   categories: StoredCategory[];
   /** Absent in data saved before recurring transactions existed. */
   recurring?: StoredRule[];
+  /** Absent in data saved before net worth existed. */
+  accounts?: StoredAccount[];
+  balances?: StoredBalance[];
   settings: StoredSettings;
 }
 
@@ -94,6 +107,8 @@ function freshData(): LedgerData {
       DEFAULT_CATEGORIES.map(([id, name, kind]) => [id, { id, name, kind, monthlyBudget: null, updatedAt: EPOCH }]),
     ),
     recurring: new Map(),
+    accounts: new Map(),
+    balances: new Map(),
     settings: { currency: 'INR', updatedAt: EPOCH },
   };
 }
@@ -105,6 +120,8 @@ export async function initStore() {
         transactions: new Map(saved.transactions.map((t) => [t.id, t])),
         categories: new Map(saved.categories.map((c) => [c.id, c])),
         recurring: new Map((saved.recurring ?? []).map((r) => [r.id, r])),
+        accounts: new Map((saved.accounts ?? []).map((a) => [a.id, a])),
+        balances: new Map((saved.balances ?? []).map((b) => [b.id, b])),
         settings: saved.settings,
       }
     : freshData();
@@ -124,6 +141,8 @@ async function persist() {
     transactions: [...data.transactions.values()],
     categories: [...data.categories.values()],
     recurring: [...data.recurring.values()],
+    accounts: [...data.accounts.values()],
+    balances: [...data.balances.values()],
     settings: data.settings,
   };
   await idbSet('data', out);
@@ -158,6 +177,22 @@ const liveTxns = () => [...data.transactions.values()].filter(isLiveTxn);
 const isLiveRule = (r: StoredRule): r is RecurringRule => !('deleted' in r);
 const liveRules = () => [...data.recurring.values()].filter(isLiveRule);
 const liveCats = () => [...data.categories.values()].filter(isLiveCat);
+
+const liveAccounts = () => [...data.accounts.values()].filter((a): a is Account => !('deleted' in a));
+const liveBalances = () => [...data.balances.values()].filter((b): b is Balance => !('deleted' in b));
+
+/** Records balances in memory; callers commit. */
+function setBalances(date: string, entries: { accountId: string; amount: number }[]) {
+  if (!isRealDate(date) || date < '2000-01-01') throw new Error('Pick a valid date');
+  if (date > todayISO()) throw new Error('A balance can’t be dated in the future');
+  for (const e of entries)
+    if (!Number.isInteger(e.amount) || e.amount < 0) throw new Error('Enter the balance (0 is fine)');
+  const ts = nowISO();
+  for (const e of entries) {
+    const id = balanceId(e.accountId, date);
+    data.balances.set(id, { id, accountId: e.accountId, date, amount: e.amount, updatedAt: ts });
+  }
+}
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -563,12 +598,22 @@ export const api = {
     const methods = new Map<PaymentMethod, number>();
     for (const t of debits) methods.set(t.paymentMethod, (methods.get(t.paymentMethod) ?? 0) + myShare(t));
 
+    const workingAmount = sum(all.filter((t) => t.type === 'credit' && t.date.startsWith(prevMonth)));
+    const today = todayISO();
+    const stillDue = today.startsWith(month)
+      ? liveRules()
+          .filter((r) => r.type === 'debit')
+          .reduce((a, r) => a + pendingDates(r, today, `${month}-${String(days).padStart(2, '0')}`).length * myShare(r), 0)
+      : 0;
+
     return {
       month,
+      workingAmount,
+      left: workingAmount - sum(debits),
+      stillDue,
       totalDebit: sum(debits),
       totalCredit: sum(credits),
       othersDebit: debits.reduce((a, t) => a + othersShare(t), 0),
-      net: sum(credits) - sum(debits),
       transactionCount: txns.length,
       previousMonthDebit: sum(all.filter((t) => t.type === 'debit' && t.date.startsWith(prevMonth))),
       byCategory: perCategory('expense', debits),
@@ -581,6 +626,58 @@ export const api = {
       },
       byPaymentMethod: [...methods.entries()].map(([method, amount]) => ({ method, amount })).filter((m) => m.amount > 0).sort((a, b) => b.amount - a.amount),
     };
+  },
+
+  // ----- net worth -----
+
+  async netWorth(): Promise<NetWorth> {
+    return computeNetWorth(liveAccounts(), liveBalances(), todayISO());
+  },
+
+  /** Create (id null) or edit an account, optionally recording a balance and removing old ones by date. */
+  async saveAccount(
+    id: string | null,
+    input: AccountInput,
+    balance: { date: string; amount: number } | null,
+    removeDates: string[] = [],
+  ): Promise<Account> {
+    const name = (input.name ?? '').trim().slice(0, 60);
+    if (!name) throw new Error('Give the account a name');
+    if (!Object.hasOwn(ACCOUNT_KINDS, input.kind)) throw new Error('Pick a type');
+    const existing = id ? liveAccounts().find((a) => a.id === id) : undefined;
+    if (id && !existing) throw new Error('Account not found');
+    if (liveAccounts().some((a) => a.id !== id && a.name.toLowerCase() === name.toLowerCase()))
+      throw new Error('You already have an account with that name');
+    const ts = nowISO();
+    const account: Account = { id: existing?.id ?? newId(), name, kind: input.kind, createdAt: existing?.createdAt ?? ts, updatedAt: ts };
+    if (balance) setBalances(balance.date, [{ accountId: account.id, amount: balance.amount }]); // throws before anything changes
+    for (const date of removeDates) {
+      if (date === balance?.date) continue; // replaced, not removed
+      const bid = balanceId(account.id, date);
+      if (data.balances.has(bid)) data.balances.set(bid, { id: bid, deleted: true, updatedAt: ts });
+    }
+    data.accounts.set(account.id, account);
+    await commit(true);
+    return account;
+  },
+
+  async recordBalances(date: string, entries: { accountId: string; amount: number }[]): Promise<void> {
+    const known = new Set(liveAccounts().map((a) => a.id));
+    if (entries.some((e) => !known.has(e.accountId))) throw new Error('Account not found');
+    setBalances(date, entries);
+    await commit(true);
+  },
+
+  /** Its balances stay stored but stop counting, so Undo brings everything back. */
+  async deleteAccount(id: string): Promise<void> {
+    if (!data.accounts.has(id)) return;
+    data.accounts.set(id, { id, deleted: true, updatedAt: nowISO() });
+    await commit(true);
+  },
+
+  async restoreAccount({ id, name, kind, createdAt }: Account): Promise<void> {
+    data.accounts.set(id, { id, name, kind, createdAt, updatedAt: nowISO() });
+    await commit(true);
   },
 
   async settings(): Promise<Settings> {

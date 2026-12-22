@@ -18,6 +18,8 @@ import { money, parseAmount, todayISO } from '../format';
 
 interface Props {
   initial: Transaction | null;
+  /** Starting values for a new entry. */
+  preset?: { type: TxnType; date: string; categoryId: string } | null;
   categories: Category[];
   onClose: () => void;
   onSaved: (t: Transaction, isNew: boolean) => void;
@@ -35,12 +37,12 @@ function readLastMethod(): PaymentMethod {
   }
 }
 
-export function TransactionForm({ initial, categories, onClose, onSaved, onDelete }: Props) {
-  const [type, setType] = useState<TxnType>(initial?.type ?? 'debit');
+export function TransactionForm({ initial, preset, categories, onClose, onSaved, onDelete }: Props) {
+  const [type, setType] = useState<TxnType>(initial?.type ?? preset?.type ?? 'debit');
   const [amountText, setAmountText] = useState(initial ? String(initial.amount / 100) : '');
   const [name, setName] = useState(initial?.name ?? '');
-  const [categoryId, setCategoryId] = useState<string>(initial?.categoryId ?? '');
-  const [date, setDate] = useState(initial?.date ?? todayISO());
+  const [categoryId, setCategoryId] = useState<string>(initial?.categoryId ?? preset?.categoryId ?? '');
+  const [date, setDate] = useState(initial?.date ?? preset?.date ?? todayISO());
   const [method, setMethod] = useState<PaymentMethod>(initial?.paymentMethod ?? readLastMethod());
   const [necessity, setNecessity] = useState<Necessity | null>(initial?.necessity ?? null);
   const [tagsText, setTagsText] = useState(initial?.tags.join(', ') ?? '');

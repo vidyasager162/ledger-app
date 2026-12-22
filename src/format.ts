@@ -26,11 +26,17 @@ export function money(minor: number, opts: { short?: boolean } = {}) {
   return fmt.format(major);
 }
 
+/** Whole units with a proper minus sign, for totals that can go below zero. */
+export const signedMoney = (v: number) => (v < 0 ? '−' : '') + money(Math.abs(v), { short: true });
+
 /** Compact axis label: ₹1.2k, ₹15k, ₹1.5L for INR. */
-export function moneyCompact(minor: number) {
+export function moneyCompact(minor: number): string {
+  if (minor < 0) return `−${moneyCompact(-minor)}`;
   const major = minor / 100;
   const sym = fmtShort.formatToParts(0).find((p) => p.type === 'currency')?.value ?? '';
+  if (currency === 'INR' && major >= 10000000) return `${sym}${+(major / 10000000).toFixed(2)}Cr`;
   if (currency === 'INR' && major >= 100000) return `${sym}${+(major / 100000).toFixed(1)}L`;
+  if (currency !== 'INR' && major >= 1000000) return `${sym}${+(major / 1000000).toFixed(2)}M`;
   if (major >= 1000) return `${sym}${+(major / 1000).toFixed(1)}k`;
   return `${sym}${Math.round(major)}`;
 }
@@ -47,6 +53,9 @@ export function parseAmount(input: string): number | null {
   return minor > 0 ? minor : null;
 }
 
+/** Like parseAmount, but zero is a valid balance (a loan that's paid off). */
+export const parseBalance = (input: string) => (/^0+(\.0*)?$/.test(input.trim()) ? 0 : parseAmount(input));
+
 export const todayISO = () => {
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -60,9 +69,9 @@ export function shiftMonth(month: string, delta: number) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
-export function monthLabel(month: string) {
+export function monthLabel(month: string, short = false) {
   const [y, m] = month.split('-').map(Number);
-  return new Date(y, m - 1, 1).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  return new Date(y, m - 1, 1).toLocaleDateString(undefined, short ? { month: 'short', year: '2-digit' } : { month: 'long', year: 'numeric' });
 }
 
 export function dayLabel(date: string) {
@@ -74,6 +83,18 @@ export function dayLabel(date: string) {
   if (date === today) return 'Today';
   if (dt.toDateString() === yest.toDateString()) return 'Yesterday';
   return dt.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
+}
+
+/** "today", "3 Dec", or "3 Dec 2025" for another year. */
+export function dateLabel(date: string) {
+  const today = todayISO();
+  if (date === today) return 'today';
+  const [y, m, d] = date.split('-').map(Number);
+  return new Date(y, m - 1, d).toLocaleDateString(undefined, {
+    day: 'numeric',
+    month: 'short',
+    ...(date.slice(0, 4) !== today.slice(0, 4) ? { year: 'numeric' as const } : {}),
+  });
 }
 
 /** For dates ahead: "today", "tomorrow", "2 Jan", or "2 Jan 2028" when it's far off. */

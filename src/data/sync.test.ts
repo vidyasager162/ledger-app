@@ -531,7 +531,7 @@ describe('shared transactions', () => {
     expect(t.amount).toBe(2200000);
     expect(t.split!.people.map((p) => p.amount)).toEqual([550000, 550000, 550000]);
     const s = await a.store.api.summary('2026-12');
-    expect(s).toMatchObject({ totalDebit: 550000, othersDebit: 1650000, net: -550000 });
+    expect(s).toMatchObject({ totalDebit: 550000, othersDebit: 1650000, left: -550000 });
     expect(s.byCategory[0].amount).toBe(550000);
     expect(s.daily[9].debit).toBe(550000);
     expect(s.necessity.want).toBe(550000);
@@ -633,5 +633,149 @@ describe('shared transactions', () => {
     const b = await newDevice();
     await b.sync.connect('me/ledger-data', 'tok');
     expect((await b.store.api.recurring()).every((x) => x.split)).toBe(true);
+  });
+});
+
+// ---------- working amount ----------
+
+describe('working amount', () => {
+  beforeEach(() => at('2026-12-22'));
+  const salary = (amount: number, date: string) =>
+    txn({ name: 'Salary', type: 'credit', categoryId: 'inc-salary', necessity: null, amount, date });
+
+  it("a month runs on the previous month's income, not its own", async () => {
+    const a = await newDevice();
+    const add = a.store.api.createTransaction;
+    await add(salary(8000000, '2026-11-30'));
+    await add(salary(50000, '2026-11-01')); // all of November's income counts, whatever the day
+    await add(salary(9000000, '2026-12-31'));
+    await add(txn({ amount: 3000000, date: '2026-12-05' }));
+    await add(txn({ amount: 100000, date: '2026-11-20' }));
+    expect(await a.store.api.summary('2026-12')).toMatchObject({ workingAmount: 8050000, left: 5050000, totalCredit: 9000000 });
+    // Nothing is carried over: January starts from December's income alone.
+    expect(await a.store.api.summary('2027-01')).toMatchObject({ workingAmount: 9000000, left: 9000000 });
+    expect(await a.store.api.summary('2026-11')).toMatchObject({ workingAmount: 0, left: -100000 });
+  });
+
+  it('counts recurring spending still due this month, at your share, and only in the current month', async () => {
+    const a = await newDevice();
+    await a.store.api.createRecurring(rule({ startDate: '2026-12-28', amount: 400000, split: equal('Asha') }));
+    await a.store.api.createRecurring(rule({ name: 'Maid', startDate: '2026-12-23', amount: 1000, frequency: 'weekly' })); // 23rd, 30th
+    await a.store.api.createRecurring(rule({ name: 'Old', startDate: '2026-12-29', paused: true }));
+    await a.store.api.createRecurring(rule({ name: 'Pay', type: 'credit', categoryId: 'inc-salary', startDate: '2026-12-31' }));
+    expect((await a.store.api.summary('2026-12')).stillDue).toBe(202000);
+    expect((await a.store.api.summary('2027-01')).stillDue).toBe(0);
+    at('2026-12-28');
+    await a.store.postDue();
+    expect((await a.store.api.summary('2026-12')).stillDue).toBe(1000);
+  });
+});
+
+// ---------- net worth ----------
+
+describe('net worth', () => {
+  beforeEach(() => at('2026-12-22'));
+  const totals = async (d: Device) => (await d.store.api.netWorth()).history.map((p) => [p.month, p.total]);
+
+  it('adds what you own, subtracts what you owe, and carries balances forward month to month', async () => {
+    const a = await newDevice();
+    const { saveAccount, recordBalances, netWorth } = a.store.api;
+    expect((await netWorth()).history).toEqual([]);
+    const bank = await saveAccount(null, { name: 'Bank', kind: 'bank' }, { date: '2026-09-30', amount: 100000 });
+    const loan = await saveAccount(null, { name: 'Loan', kind: 'loan' }, { date: '2026-10-31', amount: 250000 });
+    await recordBalances('2026-12-01', [{ accountId: bank.id, amount: 180000 }, { accountId: loan.id, amount: 0 }]);
+    expect(await totals(a)).toEqual([['2026-09', 100000], ['2026-10', -150000], ['2026-11', -150000], ['2026-12', 180000]]);
+    expect(await netWorth()).toMatchObject({ lastUpdated: '2026-12-01' });
+    // Logging transactions doesn't move it.
+    await a.store.api.createTransaction(txn());
+    expect((await totals(a)).at(-1)).toEqual(['2026-12', 180000]);
+  });
+
+  it('a second balance on the same day corrects the first; removing and deleting work, with undo', async () => {
+    const a = await newDevice();
+    const { saveAccount, recordBalances, netWorth, deleteAccount, restoreAccount } = a.store.api;
+    const bank = await saveAccount(null, { name: 'Bank', kind: 'bank' }, { date: '2026-11-30', amount: 100 });
+    await recordBalances('2026-12-22', [{ accountId: bank.id, amount: 500 }]);
+    await recordBalances('2026-12-22', [{ accountId: bank.id, amount: 300 }]);
+    expect((await netWorth()).accounts[0].history.map((h) => h.amount)).toEqual([300, 100]);
+    await saveAccount(bank.id, { name: 'Savings', kind: 'bank' }, null, ['2026-12-22']);
+    expect(await totals(a)).toEqual([['2026-11', 100], ['2026-12', 100]]);
+    const [item] = (await netWorth()).accounts;
+    await deleteAccount(bank.id);
+    expect(await netWorth()).toEqual({ accounts: [], history: [], lastUpdated: null });
+    await restoreAccount(item);
+    expect((await netWorth()).accounts[0]).toMatchObject({ name: 'Savings', history: [{ amount: 100 }] });
+    expect('history' in a.store.getData().accounts.get(bank.id)!).toBe(false);
+  });
+
+  it('rejects bad input without changing anything', async () => {
+    const a = await newDevice();
+    const { saveAccount, netWorth } = a.store.api;
+    const bank = { name: 'Bank', kind: 'bank' } as const;
+    await expect(saveAccount(null, bank, { date: '2026-12-23', amount: 1 })).rejects.toThrow(/future/);
+    await expect(saveAccount(null, bank, { date: '2026-12-01', amount: -1 })).rejects.toThrow(/balance/);
+    expect((await netWorth()).accounts).toEqual([]);
+    await saveAccount(null, bank, { date: '2026-12-01', amount: 1 });
+    await expect(saveAccount(null, { name: 'bank ', kind: 'gold' }, { date: '2026-12-01', amount: 1 })).rejects.toThrow(/already/);
+  });
+
+  it('two devices updating different accounts, or different days, keep everything', async () => {
+    const a = await newDevice();
+    const bank = await a.store.api.saveAccount(null, { name: 'Bank', kind: 'bank' }, { date: '2026-11-30', amount: 100 });
+    const mf = await a.store.api.saveAccount(null, { name: 'Funds', kind: 'investment' }, { date: '2026-11-30', amount: 1000 });
+    await a.sync.connect('me/ledger-data', 'tok');
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    await a.store.api.recordBalances('2026-12-20', [{ accountId: bank.id, amount: 200 }]);
+    await b.store.api.recordBalances('2026-12-21', [{ accountId: mf.id, amount: 3000 }]);
+    await b.store.api.recordBalances('2026-12-19', [{ accountId: bank.id, amount: 150 }]);
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    for (const d of [a, b]) expect(await totals(d)).toEqual([['2026-11', 1100], ['2026-12', 3200]]);
+    at('2026-12-23');
+    await b.store.api.deleteAccount(mf.id);
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    expect((await totals(a)).at(-1)).toEqual(['2026-12', 200]);
+  });
+
+  it('creates no files until needed, and an updated app finds files its old version ignored', async () => {
+    const a = await newDevice();
+    await a.store.api.createTransaction(txn());
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(Object.keys(gh.files()).filter((f) => /accounts|balances/.test(f))).toEqual([]);
+
+    // Another device adds net worth; this one, on the old version, sees the commit but skips the files.
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    await b.store.api.saveAccount(null, { name: 'Bank', kind: 'bank' }, { date: '2026-12-01', amount: 700 });
+    await b.sync.syncNow();
+
+    const m = new Map<string, unknown>();
+    const files = Object.fromEntries(Object.entries(gh.files()).filter(([f]) => !/accounts|balances|README/.test(f)).map(([f, content]) => [f, { sha: gh.putBlob(content), content }]));
+    m.set('sync-config', { owner: 'me', repo: 'ledger-data', token: 'tok', branch: 'main' });
+    m.set('sync-cache', { headSha: gh.head, files }); // no version, as the old app saved it
+    m.set('sync-state', { lastSyncAt: null, pending: false });
+    m.set('data', { version: 1, transactions: [], categories: [], settings: { currency: 'INR', updatedAt: '1970-01-01T00:00:00.000Z' } });
+    vi.resetModules();
+    vi.doMock('./idb', () => ({ idbGet: async (k: string) => structuredClone(m.get(k)), idbSet: async (k: string, v: unknown) => void m.set(k, structuredClone(v)), idbDelete: async (k: string) => void m.delete(k) }));
+    const store = await import('./store');
+    const sync = await import('./sync');
+    await store.initStore();
+    await sync.initSync();
+    await sync.syncNow();
+    expect((await store.api.netWorth()).accounts.map((x) => x.name)).toEqual(['Bank']);
+  });
+
+  it('chart ticks always cover the data, including flat, tiny and negative ranges', async () => {
+    const { niceTicks } = await import('../components/NetWorthChart');
+    for (const [lo, hi] of [[0, 0], [500, 500], [-300, -300], [-15000000, 42000000], [99900000, 100100000], [0, 1]]) {
+      const t = niceTicks(lo, hi);
+      expect(t[0]).toBeLessThanOrEqual(lo);
+      expect(t.at(-1)!).toBeGreaterThanOrEqual(hi);
+      expect(t.length).toBeGreaterThan(1);
+      expect(t.length).toBeLessThan(7);
+    }
   });
 });

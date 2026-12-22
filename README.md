@@ -13,6 +13,8 @@ Phone / laptop browser
     ├─ categories.json
     ├─ settings.json
     ├─ recurring.json               ← schedules for rent, subscriptions, salary
+    ├─ accounts.json                ← what you own and owe, for net worth
+    ├─ balances.json                ← the balances you record for them
     └─ transactions/2026-12.json   ← one file per month, one transaction per line
 ```
 
@@ -71,6 +73,19 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 - A recurring rule's split is copied onto each entry it adds.
 - Ledger doesn't track who has paid you back.
 
+## How the working amount works
+
+- A month runs on the **previous calendar month's income**: everything received in November is what there is to spend in December.
+- Left to spend = that income minus this month's spending (your share only). Whatever is left at month end is not carried over.
+- The daily figure also sets aside recurring spending still due this month.
+
+## How net worth works
+
+- Net worth = balances of what you own minus what you owe. You enter the balances; transactions never change them.
+- An account keeps its last balance until you record a newer one. There is one balance per account per day.
+- The trend shows each month end, using the latest balance on or before it.
+- When the app starts syncing a new kind of file, raise `CACHE_VERSION` in `sync.ts` so updated devices look for it.
+
 ## Transaction model
 
 | Field | Notes |
@@ -92,7 +107,7 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 
 ```
 src/data/     store.ts (on-device data + all queries), recurrence.ts (schedule maths), autopost.ts,
-              sync.ts, files.ts, github.ts, idb.ts
+              networth.ts, split.ts, sync.ts, files.ts, github.ts, idb.ts
 src/          React UI (Vite)
 public/       icons, manifest, service worker (offline)
 ```

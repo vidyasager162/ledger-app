@@ -3,12 +3,24 @@
 //   categories.json            all categories
 //   settings.json              currency etc.
 //   recurring.json             recurring rules (only once there is one)
+//   accounts.json             what counts towards net worth (only once there is one)
+//   balances.json             the balances entered for those accounts
 //   transactions/2026-12.json  one file per month, one transaction per line
 //
 // Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
 // tombstones so they propagate. A record missing from a file never means "deleted".
 
-import { FREQUENCIES, type StoredCategory, type StoredRule, type StoredSettings, type StoredTxn } from '../types';
+import {
+  ACCOUNT_KINDS,
+  FREQUENCIES,
+  type StoredAccount,
+  type StoredBalance,
+  type StoredCategory,
+  type StoredRule,
+  type StoredSettings,
+  type StoredTxn,
+} from '../types';
+import { balanceId } from './networth';
 import { parseSplit } from './split';
 import { isRealDate, isRecurringTxnId } from './recurrence';
 import type { LedgerData } from './store';
@@ -16,10 +28,13 @@ import type { LedgerData } from './store';
 export const CATEGORIES_PATH = 'categories.json';
 export const SETTINGS_PATH = 'settings.json';
 export const RECURRING_PATH = 'recurring.json';
+export const ACCOUNTS_PATH = 'accounts.json';
+export const BALANCES_PATH = 'balances.json';
 export const monthPath = (month: string) => `transactions/${month}.json`;
 const MONTH_PATH_RE = /^transactions\/(\d{4}-\d{2})\.json$/;
 
-export const isLedgerPath = (p: string) => p === CATEGORIES_PATH || p === SETTINGS_PATH || p === RECURRING_PATH || MONTH_PATH_RE.test(p);
+const FIXED_PATHS = [CATEGORIES_PATH, SETTINGS_PATH, RECURRING_PATH, ACCOUNTS_PATH, BALANCES_PATH];
+export const isLedgerPath = (p: string) => FIXED_PATHS.includes(p) || MONTH_PATH_RE.test(p);
 
 /** Tombstones older than this are dropped; every device will have synced long before. */
 const TOMBSTONE_TTL_MS = 180 * 24 * 3600 * 1000;
@@ -73,6 +88,16 @@ function ruleLine(r: StoredRule) {
   });
 }
 
+function accountLine(a: StoredAccount) {
+  if ('deleted' in a) return JSON.stringify({ id: a.id, deleted: true, updatedAt: a.updatedAt });
+  return JSON.stringify({ id: a.id, name: a.name, kind: a.kind, createdAt: a.createdAt, updatedAt: a.updatedAt });
+}
+
+function balanceLine(b: StoredBalance) {
+  if ('deleted' in b) return JSON.stringify({ id: b.id, deleted: true, updatedAt: b.updatedAt });
+  return JSON.stringify({ id: b.id, accountId: b.accountId, date: b.date, amount: b.amount, updatedAt: b.updatedAt });
+}
+
 const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
 
 function serializeMonth(month: string, records: StoredTxn[]) {
@@ -95,6 +120,11 @@ function serializeRules(records: StoredRule[]) {
   return `{\n  "format": "ledger/recurring@1",\n  "recurring": ${listBlock(sorted.map(ruleLine))}\n}\n`;
 }
 
+function serializeList<T extends { id: string }>(key: string, records: Iterable<T>, line: (r: T) => string) {
+  const sorted = [...records].sort((a, b) => a.id.localeCompare(b.id));
+  return `{\n  "format": "ledger/${key}@1",\n  "${key}": ${listBlock(sorted.map(line))}\n}\n`;
+}
+
 function serializeSettings(s: StoredSettings) {
   return JSON.stringify({ format: 'ledger/settings@1', currency: s.currency, updatedAt: s.updatedAt }, null, 2) + '\n';
 }
@@ -109,6 +139,10 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
   files.set(SETTINGS_PATH, serializeSettings(data.settings));
   if (data.recurring.size || existingPaths.includes(RECURRING_PATH))
     files.set(RECURRING_PATH, serializeRules([...data.recurring.values()]));
+  if (data.accounts.size || existingPaths.includes(ACCOUNTS_PATH))
+    files.set(ACCOUNTS_PATH, serializeList('accounts', data.accounts.values(), accountLine));
+  if (data.balances.size || existingPaths.includes(BALANCES_PATH))
+    files.set(BALANCES_PATH, serializeList('balances', data.balances.values(), balanceLine));
   const byMonth = new Map<string, StoredTxn[]>();
   for (const p of existingPaths) {
     const m = p.match(MONTH_PATH_RE);
@@ -129,6 +163,8 @@ export type ParsedFile =
   | { kind: 'transactions'; records: StoredTxn[] }
   | { kind: 'categories'; records: StoredCategory[] }
   | { kind: 'recurring'; records: StoredRule[] }
+  | { kind: 'accounts'; records: StoredAccount[] }
+  | { kind: 'balances'; records: StoredBalance[] }
   | { kind: 'settings'; settings: StoredSettings };
 
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -182,6 +218,22 @@ function validRule(r: any): StoredRule | null {
   };
 }
 
+function validAccount(r: any): StoredAccount | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.name) || !str(r.kind) || !Object.hasOwn(ACCOUNT_KINDS, r.kind)) return null;
+  return { id: r.id, name: r.name, kind: r.kind, createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt, updatedAt: r.updatedAt };
+}
+
+function validBalance(r: any): StoredBalance | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.accountId) || !str(r.date) || !isRealDate(r.date) || !Number.isInteger(r.amount) || r.amount < 0) return null;
+  // The id must match, or one account could end up with two balances for the same day.
+  if (r.id !== balanceId(r.accountId, r.date)) return null;
+  return { id: r.id, accountId: r.accountId, date: r.date, amount: r.amount, updatedAt: r.updatedAt };
+}
+
 /** Returns null if the file can't be understood; the caller must then leave it untouched. */
 export function parseFile(path: string, text: string): ParsedFile | null {
   let json: any;
@@ -197,6 +249,14 @@ export function parseFile(path: string, text: string): ParsedFile | null {
   if (path === RECURRING_PATH) {
     if (!Array.isArray(json?.recurring)) return null;
     return { kind: 'recurring', records: json.recurring.map(validRule).filter(Boolean) };
+  }
+  if (path === ACCOUNTS_PATH) {
+    if (!Array.isArray(json?.accounts)) return null;
+    return { kind: 'accounts', records: json.accounts.map(validAccount).filter(Boolean) };
+  }
+  if (path === BALANCES_PATH) {
+    if (!Array.isArray(json?.balances)) return null;
+    return { kind: 'balances', records: json.balances.map(validBalance).filter(Boolean) };
   }
   if (path === SETTINGS_PATH) {
     if (!str(json?.currency) || !str(json?.updatedAt)) return null;
@@ -247,7 +307,7 @@ export function mergeInto(data: LedgerData, file: ParsedFile): boolean {
 /** Drop tombstones every device has had ample time to see. Returns true if anything was removed. */
 export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
   let changed = false;
-  for (const map of [data.transactions, data.categories, data.recurring] as Map<string, { deleted?: true; updatedAt: string }>[]) {
+  for (const map of [data.transactions, data.categories, data.recurring, data.accounts, data.balances] as Map<string, { deleted?: true; updatedAt: string }>[]) {
     for (const [id, r] of map) {
       // A deleted recurring entry keeps its tombstone for good: it's what stops the rule re-adding it.
       if (isRecurringTxnId(id)) continue;
@@ -270,6 +330,8 @@ The app keeps its own copy on each device and commits here whenever something ch
 - \`categories.json\`: expense and income categories, with optional monthly budgets
 - \`settings.json\`: display currency
 - \`recurring.json\`: recurring transactions (rent, subscriptions, salary) and their schedules
+- \`accounts.json\`: what you own and owe, for net worth
+- \`balances.json\`: the balances you recorded for those accounts, one per account per day
 - \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
 
 ## Conventions

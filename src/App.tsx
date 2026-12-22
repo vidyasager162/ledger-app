@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
-import type { Category, RecurringItem, Transaction } from './types';
+import type { AccountItem, Category, RecurringItem, Transaction, TxnType } from './types';
 import { api } from './api';
 import { currentMonth, money, monthLabel, setCurrency, shiftMonth } from './format';
 import { Dashboard } from './components/Dashboard';
@@ -13,12 +13,16 @@ import { myShare } from './data/split';
 import { onAutoPosted } from './data/autopost';
 import { RecurringView } from './components/RecurringView';
 import { RecurringForm } from './components/RecurringForm';
+import { NetWorthView } from './components/NetWorthView';
+import { AccountForm } from './components/AccountForm';
+import { BalancesForm } from './components/BalancesForm';
 
-type Tab = 'dashboard' | 'transactions' | 'recurring' | 'categories';
+type Tab = 'dashboard' | 'transactions' | 'recurring' | 'networth' | 'categories';
 const ICONS: Record<Tab, ReactElement> = {
   dashboard: <path d="M4 20V10M10 20V4M16 20v-7M22 20H2" />,
   transactions: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
   recurring: <path d="M17 2l4 4-4 4M3 11V9a3 3 0 0 1 3-3h15M7 22l-4-4 4-4M21 13v2a3 3 0 0 1-3 3H3" />,
+  networth: <path d="M22 7l-8.5 8.5-5-5L2 17M16 7h6v6" />,
   categories: (
     <>
       <circle cx="12" cy="12" r="3" />
@@ -31,6 +35,7 @@ const TABS: { id: Tab; label: string; short: string }[] = [
   { id: 'dashboard', label: 'Overview', short: 'Overview' },
   { id: 'transactions', label: 'Transactions', short: 'Transactions' },
   { id: 'recurring', label: 'Recurring', short: 'Recurring' },
+  { id: 'networth', label: 'Net worth', short: 'Net worth' },
   { id: 'categories', label: 'Budgets & settings', short: 'Settings' },
 ];
 
@@ -55,6 +60,9 @@ export function App() {
   const [currency, setCur] = useState('INR');
   const [editing, setEditing] = useState<Transaction | 'new' | null>(null);
   const [editingRule, setEditingRule] = useState<RecurringItem | 'new' | null>(null);
+  const [preset, setPreset] = useState<{ type: TxnType; date: string; categoryId: string } | null>(null);
+  const [editingAccount, setEditingAccount] = useState<AccountItem | 'new' | null>(null);
+  const [updatingBalances, setUpdatingBalances] = useState(false);
   const [version, setVersion] = useState(0); // bump to make views refetch
   const [toast, setToast] = useState<ToastMsg | null>(null);
 
@@ -93,15 +101,25 @@ export function App() {
 
   useEffect(() => onAutoPosted((posted) => setToast({ text: `Added ${describePosted(posted)}` })), []);
 
+  // These sheets are short, so a leftover message would sit on top of their fields.
+  useEffect(() => {
+    if (editingAccount || updatingBalances) setToast(null);
+  }, [editingAccount, updatingBalances]);
+
   // The add button does the obvious thing for the tab you're on.
-  const add = useCallback(() => (tab === 'recurring' ? setEditingRule('new') : setEditing('new')), [tab]);
-  const addLabel = tab === 'recurring' ? 'Add recurring transaction' : 'Add transaction';
+  const add = useCallback(() => {
+    if (tab === 'recurring') setEditingRule('new');
+    else if (tab === 'networth') setEditingAccount('new');
+    else setEditing('new');
+  }, [tab]);
+  const addNoun = tab === 'recurring' ? 'recurring' : tab === 'networth' ? 'account' : 'transaction';
+  const addLabel = tab === 'recurring' ? 'Add recurring transaction' : `Add ${addNoun}`;
 
   // "n" anywhere (outside inputs) opens a new entry — the fastest path to logging a spend.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (editing || editingRule || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (editing || editingRule || editingAccount || updatingBalances || e.ctrlKey || e.metaKey || e.altKey) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return;
       if (e.key === 'n') {
         e.preventDefault();
@@ -110,7 +128,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [editing, editingRule, add]);
+  }, [editing, editingRule, editingAccount, updatingBalances, add]);
 
   const onSaved = (t: Transaction, isNew: boolean) => {
     setToast({ text: isNew ? `Added “${t.name}”` : `Updated “${t.name}”` });
@@ -165,7 +183,7 @@ export function App() {
         )}
 
         <button className="btn primary add-btn" onClick={add} title={`${addLabel} (N)`}>
-          <span aria-hidden>＋</span> Add <span className="hide-sm">{tab === 'recurring' ? 'recurring' : 'transaction'}</span>
+          <span aria-hidden>＋</span> Add <span className="hide-sm">{addNoun}</span>
         </button>
       </header>
 
@@ -192,6 +210,13 @@ export function App() {
             onSeeCategory={() => setTab('transactions')}
             onManageBudgets={() => setTab('categories')}
             onManageRecurring={() => setTab('recurring')}
+            onNetWorth={() => setTab('networth')}
+            onAddIncome={(m) => {
+              const [y, mo] = m.split('-').map(Number);
+              const salary = categories.some((c) => c.id === 'inc-salary') ? 'inc-salary' : '';
+              setPreset({ type: 'credit', date: `${m}-${new Date(y, mo, 0).getDate()}`, categoryId: salary });
+              setEditing('new');
+            }}
           />
         )}
         {tab === 'transactions' && (
@@ -206,6 +231,14 @@ export function App() {
         )}
         {tab === 'recurring' && (
           <RecurringView version={version} categories={categories} onEdit={setEditingRule} onAdd={add} />
+        )}
+        {tab === 'networth' && (
+          <NetWorthView
+            version={version}
+            onAddAccount={() => setEditingAccount('new')}
+            onEditAccount={setEditingAccount}
+            onUpdateBalances={() => setUpdatingBalances(true)}
+          />
         )}
         {tab === 'categories' && (
           <CategoriesView
@@ -251,8 +284,12 @@ export function App() {
       {editing && (
         <TransactionForm
           initial={editing === 'new' ? null : editing}
+          preset={preset}
           categories={categories}
-          onClose={() => setEditing(null)}
+          onClose={() => {
+            setEditing(null);
+            setPreset(null);
+          }}
           onSaved={onSaved}
           onDelete={(t) => {
             setEditing(null);
@@ -280,6 +317,25 @@ export function App() {
               action: { label: 'Undo', run: () => api.restoreRecurring(rule) },
             });
           }}
+        />
+      )}
+
+      {editingAccount && (
+        <AccountForm
+          initial={editingAccount === 'new' ? null : editingAccount}
+          onClose={() => setEditingAccount(null)}
+          onSaved={(name, isNew) => setToast({ text: `${isNew ? 'Added' : 'Updated'} “${name}”` })}
+          onDelete={async (a) => {
+            setEditingAccount(null);
+            await api.deleteAccount(a.id);
+            setToast({ text: `Deleted “${a.name}”`, action: { label: 'Undo', run: () => api.restoreAccount(a) } });
+          }}
+        />
+      )}
+      {updatingBalances && (
+        <BalancesForm
+          onClose={() => setUpdatingBalances(false)}
+          onSaved={(n) => setToast({ text: `Updated ${n} balance${n === 1 ? '' : 's'}` })}
         />
       )}
 

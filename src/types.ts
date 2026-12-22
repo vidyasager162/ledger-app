@@ -123,6 +123,58 @@ export type StoredTxn = Transaction | TxnTombstone;
 export type StoredCategory = Category | CategoryTombstone;
 export type StoredRule = RecurringRule | CategoryTombstone;
 
+/** What can count towards net worth. `debt` ones are subtracted. */
+export const ACCOUNT_KINDS = {
+  bank: { label: 'Bank account or cash', debt: false },
+  deposit: { label: 'Fixed deposit', debt: false },
+  investment: { label: 'Stocks & mutual funds', debt: false },
+  retirement: { label: 'EPF, PPF or NPS', debt: false },
+  gold: { label: 'Gold', debt: false },
+  property: { label: 'Property', debt: false },
+  other_asset: { label: 'Something else you own', debt: false },
+  loan: { label: 'Loan', debt: true },
+  credit_card: { label: 'Credit card dues', debt: true },
+  other_debt: { label: 'Something else you owe', debt: true },
+} as const;
+export type AccountKind = keyof typeof ACCOUNT_KINDS;
+
+export interface Account {
+  id: string;
+  name: string;
+  kind: AccountKind;
+  createdAt: string;
+  updatedAt: string;
+}
+export type AccountInput = Pick<Account, 'name' | 'kind'>;
+
+/** What an account held (or how much was owed) on a day. Entered by hand, never computed. */
+export interface Balance {
+  /** `${accountId}:${date}` */
+  id: string;
+  accountId: string;
+  date: string;
+  /** Minor units, zero or more, also for debts. */
+  amount: number;
+  updatedAt: string;
+}
+export type StoredAccount = Account | CategoryTombstone;
+export type StoredBalance = Balance | CategoryTombstone;
+
+/** An account with its balances, newest first. */
+export type AccountItem = Account & { history: Balance[] };
+export interface NetWorthPoint {
+  month: string;
+  assets: number;
+  debts: number;
+  total: number;
+}
+export interface NetWorth {
+  accounts: AccountItem[];
+  /** One point per month since the first balance; the last one is now. */
+  history: NetWorthPoint[];
+  lastUpdated: string | null;
+}
+
 export interface Settings {
   currency: string;
 }
@@ -141,9 +193,14 @@ export interface MonthSummary {
   month: string; // YYYY-MM
   totalDebit: number;
   totalCredit: number;
+  /** Last month's income: what there is to spend this month. */
+  workingAmount: number;
+  /** workingAmount minus this month's spending. Not carried into the next month. */
+  left: number;
+  /** Your share of recurring spending still to come this month (0 for other months). */
+  stillDue: number;
   /** Other people's part of what you paid this month. */
   othersDebit: number;
-  net: number;
   transactionCount: number;
   previousMonthDebit: number;
   /** Spending per expense category, largest first. */
