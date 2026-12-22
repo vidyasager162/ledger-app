@@ -1,5 +1,8 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 
+/** Sent when a sheet opens, so a leftover message doesn't sit on top of its fields. */
+export const SHEET_OPENED = 'ledger:sheet-opened';
+
 interface Props {
   title: string;
   onClose: () => void;
@@ -14,6 +17,7 @@ export function Sheet({ title, onClose, onSubmit, actions, children }: Props) {
   latest.current = { onClose, onSubmit };
 
   useEffect(() => {
+    window.dispatchEvent(new Event(SHEET_OPENED));
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {

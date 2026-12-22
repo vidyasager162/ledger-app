@@ -11,20 +11,30 @@ import {
   type Category,
   type CategoryInput,
   type CategorySpend,
+  type Contribution,
   type Frequency,
+  type Goal,
+  type GoalInput,
+  type GoalItem,
   type MonthSummary,
   type Necessity,
   type NetWorth,
   type PaymentMethod,
+  type PeopleSummary,
   type RecurringInput,
   type RecurringItem,
   type RecurringRule,
   type Settings,
+  type Settlement,
+  type SettlementInput,
   type StoredAccount,
   type StoredBalance,
   type StoredCategory,
+  type StoredContribution,
+  type StoredGoal,
   type StoredRule,
   type StoredSettings,
+  type StoredSettlement,
   type StoredTxn,
   type Transaction,
   type TransactionInput,
@@ -34,7 +44,10 @@ import { idbGet, idbSet } from './idb';
 import { myShare, normalizeSplit, othersShare, personLabel } from './split';
 import { shiftMonth, todayISO } from '../format';
 import { balanceId, computeNetWorth } from './networth';
-import { addDays, isRealDate, occurrenceId, occurrences } from './recurrence';
+import { isSaving } from './budget';
+import { computePeople } from './people';
+import { goalProgress, goalTxnId } from './goals';
+import { addDays, isRealDate, isRecurringTxnId, occurrenceId, occurrences } from './recurrence';
 
 export interface LedgerData {
   transactions: Map<string, StoredTxn>;
@@ -42,6 +55,9 @@ export interface LedgerData {
   recurring: Map<string, StoredRule>;
   accounts: Map<string, StoredAccount>;
   balances: Map<string, StoredBalance>;
+  settlements: Map<string, StoredSettlement>;
+  goals: Map<string, StoredGoal>;
+  contributions: Map<string, StoredContribution>;
   settings: StoredSettings;
 }
 
@@ -54,6 +70,10 @@ interface PersistedData {
   /** Absent in data saved before net worth existed. */
   accounts?: StoredAccount[];
   balances?: StoredBalance[];
+  /** Absent in data saved before settling up and goals existed. */
+  settlements?: StoredSettlement[];
+  goals?: StoredGoal[];
+  contributions?: StoredContribution[];
   settings: StoredSettings;
 }
 
@@ -109,6 +129,9 @@ function freshData(): LedgerData {
     recurring: new Map(),
     accounts: new Map(),
     balances: new Map(),
+    settlements: new Map(),
+    goals: new Map(),
+    contributions: new Map(),
     settings: { currency: 'INR', updatedAt: EPOCH },
   };
 }
@@ -122,6 +145,9 @@ export async function initStore() {
         recurring: new Map((saved.recurring ?? []).map((r) => [r.id, r])),
         accounts: new Map((saved.accounts ?? []).map((a) => [a.id, a])),
         balances: new Map((saved.balances ?? []).map((b) => [b.id, b])),
+        settlements: new Map((saved.settlements ?? []).map((s) => [s.id, s])),
+        goals: new Map((saved.goals ?? []).map((g) => [g.id, g])),
+        contributions: new Map((saved.contributions ?? []).map((c) => [c.id, c])),
         settings: saved.settings,
       }
     : freshData();
@@ -143,6 +169,9 @@ async function persist() {
     recurring: [...data.recurring.values()],
     accounts: [...data.accounts.values()],
     balances: [...data.balances.values()],
+    settlements: [...data.settlements.values()],
+    goals: [...data.goals.values()],
+    contributions: [...data.contributions.values()],
     settings: data.settings,
   };
   await idbSet('data', out);
@@ -180,6 +209,16 @@ const liveCats = () => [...data.categories.values()].filter(isLiveCat);
 
 const liveAccounts = () => [...data.accounts.values()].filter((a): a is Account => !('deleted' in a));
 const liveBalances = () => [...data.balances.values()].filter((b): b is Balance => !('deleted' in b));
+
+const liveSettlements = () => [...data.settlements.values()].filter((s): s is Settlement => !('deleted' in s));
+const liveGoals = () => [...data.goals.values()].filter((g): g is Goal => !('deleted' in g));
+const liveContributions = () => [...data.contributions.values()].filter((c): c is Contribution => !('deleted' in c));
+const savingIds = () => new Set(liveCats().filter(isSaving).map((c) => c.id));
+
+function checkPastDate(date: string) {
+  if (!isRealDate(date) || date < '2000-01-01') throw new Error('Pick a valid date');
+  if (date > todayISO()) throw new Error('The date can’t be in the future');
+}
 
 /** Records balances in memory; callers commit. */
 function setBalances(date: string, entries: { accountId: string; amount: number }[]) {
@@ -486,6 +525,130 @@ export const api = {
     await commit(true);
   },
 
+  /** Exact repeats (same name and amount) logged at least 3 times in 60 days, most frequent first. */
+  async frequent(): Promise<Transaction[]> {
+    const since = addDays(todayISO(), -60);
+    const groups = new Map<string, { latest: Transaction; uses: number }>();
+    for (const t of liveTxns().sort(byNewest)) {
+      if (t.type !== 'debit' || t.split || t.date < since || t.date > todayISO() || /^(rec|goal):/.test(t.id)) continue;
+      const key = `${t.name.toLowerCase()}|${t.amount}`;
+      const g = groups.get(key);
+      if (g) g.uses++;
+      else groups.set(key, { latest: t, uses: 1 });
+    }
+    return [...groups.values()]
+      .filter((g) => g.uses >= 3)
+      .sort((a, b) => b.uses - a.uses || byNewest(a.latest, b.latest))
+      .slice(0, 6)
+      .map((g) => g.latest);
+  },
+
+  /** Log the same thing again, dated today. */
+  async repeatToday(t: Transaction): Promise<Transaction> {
+    const { name, amount, type, categoryId, paymentMethod, necessity, tags } = t;
+    return api.createTransaction({ name, amount, type, categoryId, paymentMethod, necessity, tags, notes: '', date: todayISO() });
+  },
+
+  // ----- people -----
+
+  async peopleSummary(): Promise<PeopleSummary> {
+    return computePeople(liveTxns(), liveSettlements(), todayISO());
+  },
+
+  async settle(input: SettlementInput): Promise<Settlement> {
+    const person = input.person.trim().slice(0, 40);
+    if (!person) throw new Error('Who was it with?');
+    if (!Number.isInteger(input.amount) || input.amount <= 0) throw new Error('Enter an amount greater than zero');
+    checkPastDate(input.date);
+    const s: Settlement = { id: newId(), person, direction: input.direction, amount: input.amount, date: input.date, updatedAt: nowISO() };
+    data.settlements.set(s.id, s);
+    await commit(true);
+    return s;
+  },
+
+  /** Returns a function that puts it back. */
+  async deleteSettlement(id: string): Promise<() => Promise<void>> {
+    const existing = data.settlements.get(id);
+    if (!existing || 'deleted' in existing) return async () => {};
+    data.settlements.set(id, { id, deleted: true, updatedAt: nowISO() });
+    await commit(true);
+    return async () => {
+      data.settlements.set(id, { ...existing, updatedAt: nowISO() });
+      await commit(true);
+    };
+  },
+
+  // ----- goals -----
+
+  async goals(): Promise<GoalItem[]> {
+    const all = liveContributions();
+    return liveGoals()
+      .map((g) => goalProgress(g, all, todayISO()))
+      .sort((a, b) => Number(!a.remaining) - Number(!b.remaining) || a.createdAt.localeCompare(b.createdAt));
+  },
+
+  /** Create (id null) or edit a goal, optionally removing some of its contributions. */
+  async saveGoal(id: string | null, input: GoalInput, removeIds: string[] = []): Promise<Goal> {
+    const name = input.name.trim().slice(0, 60);
+    if (!name) throw new Error('Give the goal a name');
+    if (!Number.isInteger(input.target) || input.target <= 0) throw new Error('Enter how much you want to save');
+    if (!Number.isInteger(input.startAmount) || input.startAmount < 0) throw new Error('Check the amount already saved');
+    if (input.deadline && !isRealDate(input.deadline)) throw new Error('Pick a valid date');
+    const existing = id ? liveGoals().find((g) => g.id === id) : undefined;
+    if (id && !existing) throw new Error('Goal not found');
+    const ts = nowISO();
+    const goal: Goal = {
+      id: existing?.id ?? newId(),
+      name,
+      target: input.target,
+      startAmount: input.startAmount,
+      deadline: input.deadline || null,
+      createdAt: existing?.createdAt ?? ts,
+      updatedAt: ts,
+    };
+    data.goals.set(goal.id, goal);
+    for (const cid of removeIds) {
+      data.contributions.set(cid, { id: cid, deleted: true, updatedAt: ts });
+      const t = data.transactions.get(goalTxnId(cid));
+      if (t && isLiveTxn(t)) data.transactions.set(t.id, { id: t.id, date: t.date, deleted: true, updatedAt: ts });
+    }
+    await commit(true);
+    return goal;
+  },
+
+  /** Add money (or take it out, if negative). `log` also records it as this month's saving. */
+  async addToGoal(goalId: string, amount: number, date: string, log: boolean): Promise<void> {
+    const goal = liveGoals().find((g) => g.id === goalId);
+    if (!goal) throw new Error('Goal not found');
+    if (!Number.isInteger(amount) || amount === 0) throw new Error('Enter an amount greater than zero');
+    checkPastDate(date);
+    if (goalProgress(goal, liveContributions(), todayISO()).saved + amount < 0) throw new Error('That’s more than this goal has');
+    const ts = nowISO();
+    const c: Contribution = { id: newId(), goalId, amount, date, updatedAt: ts };
+    if (log && amount > 0) {
+      const saving = savingIds();
+      const categoryId = saving.has('exp-investments') ? 'exp-investments' : [...saving][0];
+      if (!categoryId) throw new Error('No category counts as saving. Choose one in Settings first.');
+      const v = validateTxn({ name: goal.name, amount, type: 'debit', categoryId, date, paymentMethod: 'net_banking', necessity: null, notes: '', tags: ['goal'] });
+      const t: Transaction = tidy({ id: goalTxnId(c.id), ...v, createdAt: ts, updatedAt: ts });
+      data.transactions.set(t.id, t);
+    }
+    data.contributions.set(c.id, c);
+    await commit(true);
+  },
+
+  /** Its contributions stay stored but stop showing, so Undo brings everything back. */
+  async deleteGoal(id: string): Promise<() => Promise<void>> {
+    const existing = data.goals.get(id);
+    if (!existing || 'deleted' in existing) return async () => {};
+    data.goals.set(id, { id, deleted: true, updatedAt: nowISO() });
+    await commit(true);
+    return async () => {
+      data.goals.set(id, { ...existing, updatedAt: nowISO() });
+      await commit(true);
+    };
+  },
+
   /** Names you've shared with before, most frequent first. */
   async people(): Promise<string[]> {
     const uses = new Map<string, number>();
@@ -550,6 +713,14 @@ export const api = {
     return c;
   },
 
+  /** Choose whether money in this category counts as set aside rather than spent. */
+  async setCategorySaving(id: string, saving: boolean): Promise<void> {
+    const c = data.categories.get(id);
+    if (!c || !isLiveCat(c) || c.kind !== 'expense') throw new Error('Category not found');
+    data.categories.set(id, { ...c, saving, updatedAt: nowISO() });
+    await commit(true);
+  },
+
   /** Delete a category; its transactions and recurring rules move to `reassignTo` (required if any exist). */
   async deleteCategory(id: string, reassignTo?: string): Promise<void> {
     const used = liveTxns().filter((t) => t.categoryId === id);
@@ -571,21 +742,45 @@ export const api = {
     const txns = all.filter((t) => t.date.startsWith(month));
     const prevMonth = shiftMonth(month, -1);
     const sum = (list: Transaction[]) => list.reduce((a, t) => a + myShare(t), 0);
-    const debits = txns.filter((t) => t.type === 'debit');
+    const saving = savingIds();
+    const isDebit = (t: Transaction) => t.type === 'debit';
+    const isSpend = (t: Transaction) => isDebit(t) && !saving.has(t.categoryId);
+    const debits = txns.filter(isSpend);
     const credits = txns.filter((t) => t.type === 'credit');
+
+    const [y, m] = month.split('-').map(Number);
+    const days = new Date(y, m, 0).getDate();
+    const today = todayISO();
+    const isCurrent = today.startsWith(month);
+    /** Your share of recurring debits still to come this month, by category. */
+    const due = new Map<string, number>();
+    if (isCurrent)
+      for (const r of liveRules()) {
+        if (r.type !== 'debit') continue;
+        const n = pendingDates(r, today, `${month}-${String(days).padStart(2, '0')}`).length;
+        if (n) due.set(r.categoryId, (due.get(r.categoryId) ?? 0) + n * myShare(r));
+      }
 
     const perCategory = (kind: 'expense' | 'income', list: Transaction[]): CategorySpend[] =>
       liveCats()
-        .filter((c) => c.kind === kind)
+        .filter((c) => c.kind === kind && !saving.has(c.id))
         .map((c) => {
           const mine = list.filter((t) => t.categoryId === c.id);
-          return { categoryId: c.id, name: c.name, budget: c.monthlyBudget, amount: sum(mine), count: mine.length };
+          const fixed = mine.filter((t) => isRecurringTxnId(t.id));
+          return {
+            categoryId: c.id,
+            name: c.name,
+            budget: c.monthlyBudget,
+            amount: sum(mine),
+            count: mine.length,
+            fixed: sum(fixed),
+            variableCount: mine.length - fixed.length,
+            due: due.get(c.id) ?? 0,
+          };
         })
         .filter((c) => c.amount > 0 || c.budget !== null)
         .sort((a, b) => b.amount - a.amount || a.name.localeCompare(b.name));
 
-    const [y, m] = month.split('-').map(Number);
-    const days = new Date(y, m, 0).getDate();
     const daily = Array.from({ length: days }, (_, i) => {
       const date = `${month}-${String(i + 1).padStart(2, '0')}`;
       return {
@@ -599,23 +794,31 @@ export const api = {
     for (const t of debits) methods.set(t.paymentMethod, (methods.get(t.paymentMethod) ?? 0) + myShare(t));
 
     const workingAmount = sum(all.filter((t) => t.type === 'credit' && t.date.startsWith(prevMonth)));
-    const today = todayISO();
-    const stillDue = today.startsWith(month)
-      ? liveRules()
-          .filter((r) => r.type === 'debit')
-          .reduce((a, r) => a + pendingDates(r, today, `${month}-${String(days).padStart(2, '0')}`).length * myShare(r), 0)
-      : 0;
+    const spent = sum(debits);
+    const invested = sum(txns.filter((t) => isDebit(t) && saving.has(t.categoryId)));
+    let stillDue = 0;
+    let savingDue = 0;
+    for (const [categoryId, amount] of due) saving.has(categoryId) ? (savingDue += amount) : (stillDue += amount);
+    // The target applies from this month on; what actually happened in past months isn't rewritten.
+    const savingsTarget = data.settings.savingsTarget ?? null;
+    const target = month >= today.slice(0, 7) ? (savingsTarget ?? 0) : 0;
+    const setAside = Math.max(target, invested);
 
     return {
       month,
       workingAmount,
-      left: workingAmount - sum(debits),
+      invested,
+      setAside,
+      savingsTarget,
+      left: workingAmount - spent - setAside,
       stillDue,
-      totalDebit: sum(debits),
+      // Recurring investments still to come fill up the target before they take anything extra.
+      free: workingAmount - spent - stillDue - Math.max(target, invested + savingDue),
+      totalDebit: spent,
       totalCredit: sum(credits),
-      othersDebit: debits.reduce((a, t) => a + othersShare(t), 0),
+      othersDebit: txns.filter(isDebit).reduce((a, t) => a + othersShare(t), 0),
       transactionCount: txns.length,
-      previousMonthDebit: sum(all.filter((t) => t.type === 'debit' && t.date.startsWith(prevMonth))),
+      previousMonthDebit: sum(all.filter((t) => isSpend(t) && t.date.startsWith(prevMonth))),
       byCategory: perCategory('expense', debits),
       incomeByCategory: perCategory('income', credits),
       daily,
@@ -681,15 +884,21 @@ export const api = {
   },
 
   async settings(): Promise<Settings> {
-    return { currency: data.settings.currency };
+    return { currency: data.settings.currency, savingsTarget: data.settings.savingsTarget ?? null };
   },
 
-  async updateSettings(s: Settings): Promise<Settings> {
+  async updateSettings(s: Pick<Settings, 'currency'>): Promise<Settings> {
     const currency = String(s.currency ?? '').toUpperCase();
     if (!/^[A-Z]{3}$/.test(currency)) throw new Error('Currency must be a 3-letter ISO code');
-    data.settings = { currency, updatedAt: nowISO() };
+    data.settings = { ...data.settings, currency, updatedAt: nowISO() };
     await commit(true);
-    return { currency };
+    return api.settings();
+  },
+
+  async setSavingsTarget(amount: number | null): Promise<void> {
+    if (amount !== null && (!Number.isInteger(amount) || amount <= 0)) throw new Error('Enter an amount greater than zero');
+    data.settings = { ...data.settings, savingsTarget: amount, updatedAt: nowISO() };
+    await commit(true);
   },
 
   /** All transactions as CSV (amounts in major units), for spreadsheets. */

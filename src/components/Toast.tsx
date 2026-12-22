@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { SHEET_OPENED } from './Sheet';
 
 export interface ToastMsg {
   text: string;
@@ -7,8 +8,12 @@ export interface ToastMsg {
 
 export function Toast({ msg, onDone }: { msg: ToastMsg; onDone: () => void }) {
   useEffect(() => {
-    const t = setTimeout(onDone, msg.action ? 6000 : 3000);
-    return () => clearTimeout(t);
+    const t = setTimeout(onDone, msg.action || msg.text.length > 50 ? 6000 : 3000);
+    window.addEventListener(SHEET_OPENED, onDone);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener(SHEET_OPENED, onDone);
+    };
   }, [msg, onDone]);
 
   return (

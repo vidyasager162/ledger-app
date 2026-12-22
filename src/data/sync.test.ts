@@ -779,3 +779,226 @@ describe('net worth', () => {
     }
   });
 });
+
+// ---------- saving vs spending, target, pace ----------
+
+const income = (amount: number, date = '2026-11-30') =>
+  txn({ name: 'Salary', type: 'credit', categoryId: 'inc-salary', necessity: null, amount, date });
+const sip = (amount: number, date = '2026-12-05') => txn({ name: 'SIP', categoryId: 'exp-investments', amount, date });
+
+describe('investing and the savings target', () => {
+  beforeEach(() => at('2026-12-22'));
+
+  it('investing is not spending anywhere, but does reduce what is left', async () => {
+    const a = await newDevice();
+    const { createTransaction: add, summary, setCategorySaving } = a.store.api;
+    await add(income(8000000));
+    await add(sip(1000000));
+    await add(txn({ amount: 500000 }));
+    const s = await summary('2026-12');
+    expect(s).toMatchObject({ totalDebit: 500000, invested: 1000000, setAside: 1000000, left: 6500000 });
+    expect(s.byCategory.map((c) => c.categoryId)).toEqual(['exp-food']);
+    expect(s.daily.reduce((x, d) => x + d.debit, 0)).toBe(500000);
+    expect(s.necessity.want + s.necessity.need + s.necessity.unmarked).toBe(500000);
+    expect((await summary('2027-01')).previousMonthDebit).toBe(500000);
+    await setCategorySaving('exp-investments', false);
+    expect(await summary('2026-12')).toMatchObject({ totalDebit: 1500000, invested: 0, left: 6500000 });
+    await setCategorySaving('exp-food', true);
+    expect(await summary('2026-12')).toMatchObject({ totalDebit: 1000000, invested: 500000 });
+    await expect(setCategorySaving('inc-salary', true)).rejects.toThrow();
+  });
+
+  it('a target reserves money, investments count towards it, and past months are not rewritten', async () => {
+    const a = await newDevice();
+    const { createTransaction: add, summary, setSavingsTarget, updateSettings, settings } = a.store.api;
+    await add(income(8000000));
+    await add(income(8000000, '2026-10-31'));
+    await add(sip(500000));
+    await setSavingsTarget(2000000);
+    expect(await summary('2026-12')).toMatchObject({ setAside: 2000000, left: 6000000 });
+    await add(sip(2500000));
+    expect(await summary('2026-12')).toMatchObject({ setAside: 3000000, left: 5000000 });
+    expect(await summary('2026-11')).toMatchObject({ setAside: 0, left: 8000000 });
+    await updateSettings({ currency: 'USD' });
+    expect(await settings()).toEqual({ currency: 'USD', savingsTarget: 2000000 });
+    await setSavingsTarget(null);
+    expect((await summary('2026-12')).left).toBe(5000000);
+    await expect(setSavingsTarget(0)).rejects.toThrow();
+  });
+
+  it('a recurring investment still to come fills the target instead of being counted twice', async () => {
+    const a = await newDevice();
+    await a.store.api.createTransaction(income(8000000));
+    await a.store.api.setSavingsTarget(2000000);
+    await a.store.api.createRecurring(rule({ name: 'SIP', categoryId: 'exp-investments', amount: 1500000, startDate: '2026-12-28' }));
+    expect(await a.store.api.summary('2026-12')).toMatchObject({ stillDue: 0, free: 6000000 });
+    await a.store.api.createRecurring(rule({ name: 'SIP2', categoryId: 'exp-investments', amount: 1000000, startDate: '2026-12-29' }));
+    await a.store.api.createRecurring(rule({ name: 'Wifi', categoryId: 'exp-bills', amount: 100000, startDate: '2026-12-29' }));
+    expect(await a.store.api.summary('2026-12')).toMatchObject({ stillDue: 100000, left: 6000000, free: 5400000 });
+  });
+});
+
+describe('budget pace', () => {
+  it('warns only when there is a real reason to', async () => {
+    const { budgetPace } = await import('./budget');
+    const p = (over: object, day: number | null = 10) =>
+      budgetPace({ amount: 0, budget: 10000, fixed: 0, due: 0, variableCount: 5, ...over }, day, 30);
+    expect(p({ amount: 3000 })).toMatchObject({ status: 'good', perDay: 333 });
+    expect(p({ amount: 5000 })).toMatchObject({ reason: 'pace', overBy: 5000, perDay: 238 });
+    expect(p({ amount: 5000, variableCount: 2 }).status).toBe('good'); // too few entries to project
+    expect(p({ amount: 5000 }, 3).status).toBe('good'); // too early
+    expect(p({ amount: 5000 }, null).status).toBe('good'); // a past month has no pace
+    expect(p({ amount: 10001 })).toMatchObject({ status: 'critical', reason: 'over', overBy: 1 });
+    expect(p({ amount: 10000, fixed: 10000, variableCount: 0 }).status).toBe('good'); // rent, paid in full
+    expect(p({ amount: 1000, due: 9500 })).toMatchObject({ reason: 'due', overBy: 500, perDay: 0 });
+    expect(p({ amount: 8000 }, 29)).toMatchObject({ reason: 'near', perDay: 1000 });
+  });
+
+  it('the summary separates recurring entries from the rest', async () => {
+    at('2026-12-01');
+    const a = await newDevice();
+    await a.store.api.createRecurring(rule({ startDate: '2026-12-02', categoryId: 'exp-food', amount: 700 }));
+    await a.store.api.createRecurring(rule({ name: 'B', startDate: '2026-12-28', categoryId: 'exp-food', amount: 50 }));
+    at('2026-12-22');
+    await a.store.postDue();
+    await a.store.api.createTransaction(txn({ amount: 100 }));
+    expect((await a.store.api.summary('2026-12')).byCategory[0]).toMatchObject({ amount: 800, fixed: 700, variableCount: 1, due: 50 });
+  });
+});
+
+describe('one-tap repeats', () => {
+  it('offers exact repeats only, and logs them dated today', async () => {
+    at('2026-12-22');
+    const a = await newDevice();
+    const { createTransaction: add, frequent, repeatToday, createRecurring } = a.store.api;
+    for (const d of ['2026-12-01', '2026-12-02', '2026-12-03']) {
+      await add(txn({ name: 'Chai', amount: 2000, date: d, notes: 'with Ravi' }));
+      await add(txn({ name: 'Lunch', amount: 10000 + Number(d.slice(-1)), date: d }));
+      await add(txn({ name: 'Old', date: d.replace('2026-12', '2026-09') }));
+      await add(txn({ name: 'Cab', date: d, split: equal('Asha') }));
+      await add(sip(100, d));
+    }
+    await createRecurring(rule({ name: 'Paper', amount: 500, frequency: 'weekly', startDate: '2026-11-20' }), true);
+    expect((await frequent()).map((t) => t.name).sort()).toEqual(['Chai', 'SIP']);
+    const t = await repeatToday((await frequent()).find((x) => x.name === 'Chai')!);
+    expect(t).toMatchObject({ name: 'Chai', amount: 2000, date: '2026-12-22', notes: '' });
+    expect((await frequent())[0].name).toBe('Chai');
+  });
+});
+
+// ---------- people ----------
+
+describe('who owes whom', () => {
+  beforeEach(() => at('2026-12-22'));
+  const balances = async (d: Device) => Object.fromEntries((await d.store.api.peopleSummary()).people.map((p) => [p.name, p.balance]));
+
+  it('adds up shares, and payments settle them without touching income or spending', async () => {
+    const a = await newDevice();
+    const { createTransaction: add, settle, deleteSettlement, peopleSummary, summary, updateTransaction } = a.store.api;
+    const rent = await add(txn({ amount: 2200000, split: equal('Asha', 'Ravi', '') }));
+    await add(txn({ amount: 10000, split: equal(' asha ') }));
+    await add(txn({ name: 'Deposit back', type: 'credit', categoryId: 'inc-other', necessity: null, amount: 40000, split: equal('Ravi') }));
+    await add(txn({ amount: 9000, date: '2026-12-30', split: equal('Asha') })); // hasn't happened yet
+    expect(await balances(a)).toEqual({ Asha: 555000, Ravi: 530000 });
+    expect((await peopleSummary()).unnamed).toBe(550000);
+
+    const before = await summary('2026-12');
+    const s = await settle({ person: 'ASHA', direction: 'in', amount: 555000, date: '2026-12-22' });
+    await settle({ person: 'Ravi', direction: 'in', amount: 600000, date: '2026-12-22' });
+    expect(await balances(a)).toEqual({ Ravi: -70000, Asha: 0 });
+    await settle({ person: 'Ravi', direction: 'out', amount: 70000, date: '2026-12-22' });
+    expect(await summary('2026-12')).toEqual(before);
+
+    const undo = await deleteSettlement(s.id);
+    expect((await balances(a)).Asha).toBe(555000);
+    await undo();
+    expect((await balances(a)).Asha).toBe(0);
+    await updateTransaction(rent.id, txn({ amount: 2200000 })); // un-sharing corrects the balance
+    expect((await balances(a)).asha).toBe(-550000);
+    await expect(settle({ person: 'X', direction: 'in', amount: 1, date: '2026-12-23' })).rejects.toThrow(/future/);
+    await expect(settle({ person: 'X', direction: 'in', amount: 0, date: '2026-12-22' })).rejects.toThrow();
+  });
+});
+
+// ---------- goals ----------
+
+describe('goals', () => {
+  beforeEach(() => at('2026-12-22'));
+  const goal = { name: 'Trip', target: 6000000, startAmount: 1000000, deadline: null };
+
+  it('estimates the finish from recent months, ignoring what was saved beforehand', async () => {
+    const a = await newDevice();
+    const { saveGoal, addToGoal, goals } = a.store.api;
+    const g = await saveGoal(null, goal);
+    expect((await goals())[0]).toMatchObject({ saved: 1000000, perMonth: 0, finishMonth: null });
+    await addToGoal(g.id, 1000000, '2026-10-10', false);
+    await addToGoal(g.id, 1000000, '2026-11-10', false);
+    // Nothing yet in December doesn't drag the average down.
+    expect((await goals())[0]).toMatchObject({ saved: 3000000, remaining: 3000000, perMonth: 1000000, finishMonth: '2027-02' });
+    await addToGoal(g.id, 1000000, '2026-12-10', false);
+    expect((await goals())[0]).toMatchObject({ perMonth: 1000000, finishMonth: '2027-02' });
+    await saveGoal(g.id, { ...goal, deadline: '2027-01-31' });
+    expect((await goals())[0].neededPerMonth).toBe(2000000);
+    await saveGoal(g.id, { ...goal, deadline: '2020-01-31' });
+    expect((await goals())[0].neededPerMonth).toBe(2000000);
+    await addToGoal(g.id, 2000000, '2026-12-11', false);
+    expect((await goals())[0]).toMatchObject({ remaining: 0, finishMonth: null, neededPerMonth: null });
+  });
+
+  it('logging alongside creates one saving entry, removed together; bad amounts change nothing', async () => {
+    const a = await newDevice();
+    const { saveGoal, addToGoal, goals, summary, transactions, setCategorySaving, deleteGoal } = a.store.api;
+    const g = await saveGoal(null, { ...goal, startAmount: 0 });
+    await addToGoal(g.id, 500000, '2026-12-20', true);
+    expect(await summary('2026-12')).toMatchObject({ invested: 500000, totalDebit: 0 });
+    await expect(addToGoal(g.id, -600000, '2026-12-20', true)).rejects.toThrow(/more than/);
+    await addToGoal(g.id, -100000, '2026-12-21', true); // taking out never logs
+    expect(await transactions({})).toHaveLength(1);
+    expect((await goals())[0].saved).toBe(400000);
+    await setCategorySaving('exp-investments', false);
+    await expect(addToGoal(g.id, 100, '2026-12-20', true)).rejects.toThrow(/Settings/);
+    expect((await goals())[0].contributions).toHaveLength(2);
+    const first = (await goals())[0].contributions.find((c) => c.amount > 0)!;
+    await saveGoal(g.id, { ...goal, startAmount: 0 }, [first.id]);
+    expect(await transactions({})).toHaveLength(0);
+    const undo = await deleteGoal(g.id);
+    expect(await goals()).toEqual([]);
+    await undo();
+    expect((await goals())[0].contributions).toHaveLength(1);
+  });
+});
+
+describe('syncing settlements, goals and saving settings', () => {
+  beforeEach(() => at('2026-12-22'));
+
+  it('reaches another device, and survives a device on the previous version', async () => {
+    const a = await newDevice();
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(Object.keys(gh.files()).filter((f) => /settlements|goals|contributions/.test(f))).toEqual([]);
+    const g = await a.store.api.saveGoal(null, { name: 'Trip', target: 100000, startAmount: 0, deadline: '2027-06-30' });
+    await a.store.api.addToGoal(g.id, 5000, '2026-12-20', true);
+    await a.store.api.settle({ person: 'Asha', direction: 'in', amount: 700, date: '2026-12-21' });
+    await a.store.api.setSavingsTarget(20000);
+    await a.store.api.setCategorySaving('exp-gifts', true);
+    await a.sync.syncNow();
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    const same = async () => {
+      expect(await b.store.api.goals()).toEqual(await a.store.api.goals());
+      expect(await b.store.api.peopleSummary()).toEqual(await a.store.api.peopleSummary());
+      expect(await b.store.api.summary('2026-12')).toEqual(await a.store.api.summary('2026-12'));
+      expect((await b.store.api.settings()).savingsTarget).toBe(20000);
+      expect((await b.store.api.categories()).find((c) => c.id === 'exp-gifts')!.saving).toBe(true);
+    };
+    await same();
+
+    // The previous version rewrites these files without the fields it doesn't know.
+    gh.editFile('categories.json', gh.files()['categories.json'].replaceAll(',"saving":true', ''));
+    gh.editFile('settings.json', gh.files()['settings.json'].replace(/\s*"savingsTarget": 20000,/, ''));
+    expect(gh.files()['categories.json'] + gh.files()['settings.json']).not.toMatch(/saving"|savingsTarget/);
+    await b.sync.syncNow();
+    await a.sync.syncNow();
+    await same();
+    expect(gh.files()['settings.json']).toContain('savingsTarget');
+  });
+});

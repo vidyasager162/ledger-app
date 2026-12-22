@@ -3,6 +3,7 @@ import type { Category, CategoryKind } from '../types';
 import { api } from '../api';
 import { getCurrency, money, parseAmount } from '../format';
 import { exportCsv } from '../download';
+import { isSaving } from '../data/budget';
 import { SyncCard } from './SyncCard';
 
 interface Props {
@@ -29,6 +30,8 @@ export function CategoriesView({ categories, currency, onChanged, onCurrencyChan
       />
       <CategoryGroup title="Income categories" kind="income" categories={categories} onChanged={onChanged} notify={notify} />
 
+      <SavingCategories categories={categories} />
+
       <div className="card">
         <h3>Settings</h3>
         <label className="field inline">
@@ -43,6 +46,30 @@ export function CategoriesView({ categories, currency, onChanged, onCurrencyChan
         <button type="button" className="btn ghost" onClick={exportCsv}>
           Export all transactions (CSV)
         </button>
+      </div>
+    </div>
+  );
+}
+
+/** Which expense categories are really saving, so they don't count as spending. */
+function SavingCategories({ categories }: { categories: Category[] }) {
+  return (
+    <div className="card">
+      <h3>Counts as saving</h3>
+      <p className="muted small">
+        Money in these categories shows as invested, not spent. They have no budget; use a savings target on the Overview instead.
+      </p>
+      <div className="chips">
+        {categories
+          .filter((c) => c.kind === 'expense')
+          .map((c) => {
+            const on = isSaving(c);
+            return (
+              <button key={c.id} type="button" className={on ? 'chip active' : 'chip'} aria-pressed={on} onClick={() => api.setCategorySaving(c.id, !on)}>
+                {c.name}
+              </button>
+            );
+          })}
       </div>
     </div>
   );
@@ -66,7 +93,7 @@ function CategoryGroup({
   const list = categories.filter((c) => c.kind === kind);
   const [newName, setNewName] = useState('');
   const [error, setError] = useState<string | null>(null);
-  const totalBudget = list.reduce((a, c) => a + (c.monthlyBudget ?? 0), 0);
+  const totalBudget = list.reduce((a, c) => a + (isSaving(c) ? 0 : (c.monthlyBudget ?? 0)), 0);
 
   const add = async () => {
     if (!newName.trim()) return;
@@ -187,7 +214,8 @@ function CategoryRow({
         onKeyDown={(e) => e.key === 'Enter' && (e.currentTarget as HTMLInputElement).blur()}
       />
       <span className="muted small cat-count">{count} txn</span>
-      {cat.kind === 'expense' && (
+      {isSaving(cat) && <span className="pill">Saving</span>}
+      {cat.kind === 'expense' && !isSaving(cat) && (
         <label className="budget-input" title="Monthly budget">
           <span className="muted">{symbol}</span>
           <input

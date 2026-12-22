@@ -10,6 +10,7 @@ import {
 import { api } from '../api';
 import { dayLabel, money } from '../format';
 import { exportCsv } from '../download';
+import { isSaving } from '../data/budget';
 import { myShare, othersShare } from '../data/split';
 import { isRecurringTxnId } from '../data/recurrence';
 
@@ -51,6 +52,8 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
 
   const catName = useMemo(() => new Map(categories.map((c) => [c.id, c.name])), [categories]);
 
+  const saving = useMemo(() => new Set(categories.filter(isSaving).map((c) => c.id)), [categories]);
+
   const groups = useMemo(() => {
     const g = new Map<string, Transaction[]>();
     for (const r of rows ?? []) {
@@ -64,9 +67,17 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
     let out = 0;
     let inn = 0;
     let others = 0;
-    for (const r of rows ?? []) r.type === 'debit' ? (out += myShare(r), (others += othersShare(r))) : (inn += myShare(r));
-    return { out, inn, others };
-  }, [rows]);
+    let invested = 0;
+    for (const r of rows ?? []) {
+      if (r.type === 'credit') inn += myShare(r);
+      else {
+        others += othersShare(r);
+        if (saving.has(r.categoryId)) invested += myShare(r);
+        else out += myShare(r);
+      }
+    }
+    return { out, inn, others, invested };
+  }, [rows, saving]);
 
   const activeFilters = [type, categoryId, paymentMethod, allTime].filter(Boolean).length;
   const filtered = Boolean(q || type || categoryId || paymentMethod);
@@ -148,8 +159,13 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
         <div className="list-summary">
           <span>{rows.length} transactions</span>
           <span>
-            Out <strong>{money(totals.out)}</strong>
+            Spent <strong>{money(totals.out)}</strong>
           </span>
+          {totals.invested > 0 && (
+            <span>
+              Invested <strong>{money(totals.invested)}</strong>
+            </span>
+          )}
           <span>
             In <strong className="pos">{money(totals.inn)}</strong>
           </span>
@@ -176,7 +192,7 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
 
       <div className="day-groups">
         {groups.map(([date, items]) => {
-          const dayOut = items.filter((i) => i.type === 'debit').reduce((a, i) => a + myShare(i), 0);
+          const dayOut = items.filter((i) => i.type === 'debit' && !saving.has(i.categoryId)).reduce((a, i) => a + myShare(i), 0);
           return (
             <div key={date} className="day-group">
               <div className="day-head">

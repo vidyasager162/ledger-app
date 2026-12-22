@@ -15,6 +15,7 @@ import { RecurringView } from './components/RecurringView';
 import { RecurringForm } from './components/RecurringForm';
 import { NetWorthView } from './components/NetWorthView';
 import { AccountForm } from './components/AccountForm';
+import { budgetLines, paceText } from './components/Budgets';
 import { BalancesForm } from './components/BalancesForm';
 
 type Tab = 'dashboard' | 'transactions' | 'recurring' | 'networth' | 'categories';
@@ -101,11 +102,6 @@ export function App() {
 
   useEffect(() => onAutoPosted((posted) => setToast({ text: `Added ${describePosted(posted)}` })), []);
 
-  // These sheets are short, so a leftover message would sit on top of their fields.
-  useEffect(() => {
-    if (editingAccount || updatingBalances) setToast(null);
-  }, [editingAccount, updatingBalances]);
-
   // The add button does the obvious thing for the tab you're on.
   const add = useCallback(() => {
     if (tab === 'recurring') setEditingRule('new');
@@ -119,7 +115,7 @@ export function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (editing || editingRule || editingAccount || updatingBalances || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (editing || editingRule || editingAccount || updatingBalances || document.querySelector('.modal') || e.ctrlKey || e.metaKey || e.altKey) return;
       if (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)) return;
       if (e.key === 'n') {
         e.preventDefault();
@@ -130,8 +126,24 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [editing, editingRule, editingAccount, updatingBalances, add]);
 
-  const onSaved = (t: Transaction, isNew: boolean) => {
-    setToast({ text: isNew ? `Added “${t.name}”` : `Updated “${t.name}”` });
+  /** After logging a spend, say so straight away if its budget needs attention. */
+  const budgetWarning = async (t: Transaction) => {
+    const now = currentMonth();
+    if (t.type !== 'debit' || !t.date.startsWith(now)) return '';
+    const s = await api.summary(now);
+    const line = budgetLines(s.byCategory, new Date().getDate(), s.daily.length).find((l) => l.key === t.categoryId);
+    return line && line.pace.status !== 'good' ? `. ${line.name}: ${paceText(line.pace, line.c.budget - line.c.amount)}` : '';
+  };
+
+  const onSaved = async (t: Transaction, isNew: boolean) => {
+    setToast({ text: `${isNew ? 'Added' : 'Updated'} “${t.name}”${await budgetWarning(t)}` });
+  };
+
+  const onQuickAdded = async (t: Transaction) => {
+    setToast({
+      text: `Added “${t.name}”${await budgetWarning(t)}`,
+      action: { label: 'Undo', run: () => api.deleteTransaction(t.id) },
+    });
   };
 
   const onDeleted = async (t: Transaction) => {
@@ -211,6 +223,8 @@ export function App() {
             onManageBudgets={() => setTab('categories')}
             onManageRecurring={() => setTab('recurring')}
             onNetWorth={() => setTab('networth')}
+            onQuickAdded={onQuickAdded}
+            notify={setToast}
             onAddIncome={(m) => {
               const [y, mo] = m.split('-').map(Number);
               const salary = categories.some((c) => c.id === 'inc-salary') ? 'inc-salary' : '';
@@ -238,6 +252,7 @@ export function App() {
             onAddAccount={() => setEditingAccount('new')}
             onEditAccount={setEditingAccount}
             onUpdateBalances={() => setUpdatingBalances(true)}
+            notify={setToast}
           />
         )}
         {tab === 'categories' && (

@@ -5,6 +5,9 @@
 //   recurring.json             recurring rules (only once there is one)
 //   accounts.json             what counts towards net worth (only once there is one)
 //   balances.json             the balances entered for those accounts
+//   settlements.json          payments between you and people you share with
+//   goals.json                savings goals
+//   contributions.json        money added to those goals
 //   transactions/2026-12.json  one file per month, one transaction per line
 //
 // Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
@@ -16,8 +19,11 @@ import {
   type StoredAccount,
   type StoredBalance,
   type StoredCategory,
+  type StoredContribution,
+  type StoredGoal,
   type StoredRule,
   type StoredSettings,
+  type StoredSettlement,
   type StoredTxn,
 } from '../types';
 import { balanceId } from './networth';
@@ -33,7 +39,19 @@ export const BALANCES_PATH = 'balances.json';
 export const monthPath = (month: string) => `transactions/${month}.json`;
 const MONTH_PATH_RE = /^transactions\/(\d{4}-\d{2})\.json$/;
 
-const FIXED_PATHS = [CATEGORIES_PATH, SETTINGS_PATH, RECURRING_PATH, ACCOUNTS_PATH, BALANCES_PATH];
+export const SETTLEMENTS_PATH = 'settlements.json';
+export const GOALS_PATH = 'goals.json';
+export const CONTRIBUTIONS_PATH = 'contributions.json';
+const FIXED_PATHS = [
+  CATEGORIES_PATH,
+  SETTINGS_PATH,
+  RECURRING_PATH,
+  ACCOUNTS_PATH,
+  BALANCES_PATH,
+  SETTLEMENTS_PATH,
+  GOALS_PATH,
+  CONTRIBUTIONS_PATH,
+];
 export const isLedgerPath = (p: string) => FIXED_PATHS.includes(p) || MONTH_PATH_RE.test(p);
 
 /** Tombstones older than this are dropped; every device will have synced long before. */
@@ -62,7 +80,7 @@ function txnLine(t: StoredTxn) {
 
 function categoryLine(c: StoredCategory) {
   if ('deleted' in c) return JSON.stringify({ id: c.id, deleted: true, updatedAt: c.updatedAt });
-  return JSON.stringify({ id: c.id, name: c.name, kind: c.kind, monthlyBudget: c.monthlyBudget, updatedAt: c.updatedAt });
+  return JSON.stringify({ id: c.id, name: c.name, kind: c.kind, monthlyBudget: c.monthlyBudget, saving: c.saving, updatedAt: c.updatedAt });
 }
 
 function ruleLine(r: StoredRule) {
@@ -98,6 +116,29 @@ function balanceLine(b: StoredBalance) {
   return JSON.stringify({ id: b.id, accountId: b.accountId, date: b.date, amount: b.amount, updatedAt: b.updatedAt });
 }
 
+function settlementLine(s: StoredSettlement) {
+  if ('deleted' in s) return JSON.stringify({ id: s.id, deleted: true, updatedAt: s.updatedAt });
+  return JSON.stringify({ id: s.id, date: s.date, person: s.person, direction: s.direction, amount: s.amount, updatedAt: s.updatedAt });
+}
+
+function goalLine(g: StoredGoal) {
+  if ('deleted' in g) return JSON.stringify({ id: g.id, deleted: true, updatedAt: g.updatedAt });
+  return JSON.stringify({
+    id: g.id,
+    name: g.name,
+    target: g.target,
+    startAmount: g.startAmount,
+    deadline: g.deadline,
+    createdAt: g.createdAt,
+    updatedAt: g.updatedAt,
+  });
+}
+
+function contributionLine(c: StoredContribution) {
+  if ('deleted' in c) return JSON.stringify({ id: c.id, deleted: true, updatedAt: c.updatedAt });
+  return JSON.stringify({ id: c.id, goalId: c.goalId, date: c.date, amount: c.amount, updatedAt: c.updatedAt });
+}
+
 const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
 
 function serializeMonth(month: string, records: StoredTxn[]) {
@@ -126,7 +167,7 @@ function serializeList<T extends { id: string }>(key: string, records: Iterable<
 }
 
 function serializeSettings(s: StoredSettings) {
-  return JSON.stringify({ format: 'ledger/settings@1', currency: s.currency, updatedAt: s.updatedAt }, null, 2) + '\n';
+  return JSON.stringify({ format: 'ledger/settings@1', currency: s.currency, savingsTarget: s.savingsTarget, updatedAt: s.updatedAt }, null, 2) + '\n';
 }
 
 /**
@@ -143,6 +184,12 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
     files.set(ACCOUNTS_PATH, serializeList('accounts', data.accounts.values(), accountLine));
   if (data.balances.size || existingPaths.includes(BALANCES_PATH))
     files.set(BALANCES_PATH, serializeList('balances', data.balances.values(), balanceLine));
+  if (data.settlements.size || existingPaths.includes(SETTLEMENTS_PATH))
+    files.set(SETTLEMENTS_PATH, serializeList('settlements', data.settlements.values(), settlementLine));
+  if (data.goals.size || existingPaths.includes(GOALS_PATH))
+    files.set(GOALS_PATH, serializeList('goals', data.goals.values(), goalLine));
+  if (data.contributions.size || existingPaths.includes(CONTRIBUTIONS_PATH))
+    files.set(CONTRIBUTIONS_PATH, serializeList('contributions', data.contributions.values(), contributionLine));
   const byMonth = new Map<string, StoredTxn[]>();
   for (const p of existingPaths) {
     const m = p.match(MONTH_PATH_RE);
@@ -165,6 +212,9 @@ export type ParsedFile =
   | { kind: 'recurring'; records: StoredRule[] }
   | { kind: 'accounts'; records: StoredAccount[] }
   | { kind: 'balances'; records: StoredBalance[] }
+  | { kind: 'settlements'; records: StoredSettlement[] }
+  | { kind: 'goals'; records: StoredGoal[] }
+  | { kind: 'contributions'; records: StoredContribution[] }
   | { kind: 'settings'; settings: StoredSettings };
 
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -198,7 +248,14 @@ function validCategory(r: any): StoredCategory | null {
   if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
   if (!str(r.name) || (r.kind !== 'expense' && r.kind !== 'income')) return null;
   const budget = Number.isInteger(r.monthlyBudget) && r.monthlyBudget > 0 ? r.monthlyBudget : null;
-  return { id: r.id, name: r.name, kind: r.kind, monthlyBudget: budget, updatedAt: r.updatedAt };
+  return {
+    id: r.id,
+    name: r.name,
+    kind: r.kind,
+    monthlyBudget: budget,
+    ...(typeof r.saving === 'boolean' ? { saving: r.saving } : {}),
+    updatedAt: r.updatedAt,
+  };
 }
 
 function validRule(r: any): StoredRule | null {
@@ -234,6 +291,38 @@ function validBalance(r: any): StoredBalance | null {
   return { id: r.id, accountId: r.accountId, date: r.date, amount: r.amount, updatedAt: r.updatedAt };
 }
 
+const positive = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0;
+
+function validSettlement(r: any): StoredSettlement | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.person) || !r.person.trim() || !str(r.date) || !isRealDate(r.date) || !positive(r.amount)) return null;
+  if (r.direction !== 'in' && r.direction !== 'out') return null;
+  return { id: r.id, person: r.person, direction: r.direction, amount: r.amount, date: r.date, updatedAt: r.updatedAt };
+}
+
+function validGoal(r: any): StoredGoal | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.name) || !positive(r.target)) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    target: r.target,
+    startAmount: positive(r.startAmount) ? r.startAmount : 0,
+    deadline: str(r.deadline) && isRealDate(r.deadline) ? r.deadline : null,
+    createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
+function validContribution(r: any): StoredContribution | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.goalId) || !str(r.date) || !isRealDate(r.date) || !Number.isInteger(r.amount) || r.amount === 0) return null;
+  return { id: r.id, goalId: r.goalId, amount: r.amount, date: r.date, updatedAt: r.updatedAt };
+}
+
 /** Returns null if the file can't be understood; the caller must then leave it untouched. */
 export function parseFile(path: string, text: string): ParsedFile | null {
   let json: any;
@@ -258,9 +347,22 @@ export function parseFile(path: string, text: string): ParsedFile | null {
     if (!Array.isArray(json?.balances)) return null;
     return { kind: 'balances', records: json.balances.map(validBalance).filter(Boolean) };
   }
+  if (path === SETTLEMENTS_PATH) {
+    if (!Array.isArray(json?.settlements)) return null;
+    return { kind: 'settlements', records: json.settlements.map(validSettlement).filter(Boolean) };
+  }
+  if (path === GOALS_PATH) {
+    if (!Array.isArray(json?.goals)) return null;
+    return { kind: 'goals', records: json.goals.map(validGoal).filter(Boolean) };
+  }
+  if (path === CONTRIBUTIONS_PATH) {
+    if (!Array.isArray(json?.contributions)) return null;
+    return { kind: 'contributions', records: json.contributions.map(validContribution).filter(Boolean) };
+  }
   if (path === SETTINGS_PATH) {
     if (!str(json?.currency) || !str(json?.updatedAt)) return null;
-    return { kind: 'settings', settings: { currency: json.currency, updatedAt: json.updatedAt } };
+    const target = positive(json.savingsTarget) || json.savingsTarget === null ? { savingsTarget: json.savingsTarget } : {};
+    return { kind: 'settings', settings: { currency: json.currency, ...target, updatedAt: json.updatedAt } };
   }
   if (MONTH_PATH_RE.test(path)) {
     if (!Array.isArray(json?.transactions)) return null;
@@ -274,9 +376,9 @@ export function parseFile(path: string, text: string): ParsedFile | null {
 /** Deterministic winner so every device picks the same one, even on equal timestamps. */
 function newer<T extends { updatedAt: string }>(a: T, b: T): T {
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
-  // A device still running a version from before splits drops them without touching updatedAt.
-  // Prefer the copy that still has one, so nothing is lost while devices update.
-  if ('split' in a !== 'split' in b) return 'split' in a ? a : b;
+  // A device still running an older version drops fields it doesn't know, without touching updatedAt.
+  // Prefer the copy that still has them, so nothing is lost while devices update.
+  for (const field of ['split', 'saving', 'savingsTarget']) if (field in a !== field in b) return field in a ? a : b;
   return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
 }
 
@@ -307,7 +409,16 @@ export function mergeInto(data: LedgerData, file: ParsedFile): boolean {
 /** Drop tombstones every device has had ample time to see. Returns true if anything was removed. */
 export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
   let changed = false;
-  for (const map of [data.transactions, data.categories, data.recurring, data.accounts, data.balances] as Map<string, { deleted?: true; updatedAt: string }>[]) {
+  for (const map of [
+    data.transactions,
+    data.categories,
+    data.recurring,
+    data.accounts,
+    data.balances,
+    data.settlements,
+    data.goals,
+    data.contributions,
+  ] as Map<string, { deleted?: true; updatedAt: string }>[]) {
     for (const [id, r] of map) {
       // A deleted recurring entry keeps its tombstone for good: it's what stops the rule re-adding it.
       if (isRecurringTxnId(id)) continue;
@@ -328,10 +439,12 @@ The app keeps its own copy on each device and commits here whenever something ch
 ## Files
 
 - \`categories.json\`: expense and income categories, with optional monthly budgets
-- \`settings.json\`: display currency
+- \`settings.json\`: display currency and monthly savings target
 - \`recurring.json\`: recurring transactions (rent, subscriptions, salary) and their schedules
 - \`accounts.json\`: what you own and owe, for net worth
 - \`balances.json\`: the balances you recorded for those accounts, one per account per day
+- \`settlements.json\`: payments between you and people you share with (\`in\` = they paid you)
+- \`goals.json\`, \`contributions.json\`: savings goals and the money added to them
 - \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
 
 ## Conventions

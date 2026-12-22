@@ -15,6 +15,8 @@ Phone / laptop browser
     ├─ recurring.json               ← schedules for rent, subscriptions, salary
     ├─ accounts.json                ← what you own and owe, for net worth
     ├─ balances.json                ← the balances you record for them
+    ├─ settlements.json             ← payments that settle shared transactions
+    ├─ goals.json, contributions.json  ← savings goals and money added to them
     └─ transactions/2026-12.json   ← one file per month, one transaction per line
 ```
 
@@ -71,13 +73,22 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 - Every total, chart and budget counts only your share. The full amount stays on the transaction.
 - In an equal split, any leftover paise go to you, so the shares always add up exactly.
 - A recurring rule's split is copied onto each entry it adds.
-- Ledger doesn't track who has paid you back.
+- Balances with each person are worked out from shared transactions plus recorded payments (`settlements.json`), never stored. Names match regardless of capitals.
+- Settling up isn't income or spending. People without a name can't be tracked.
 
 ## How the working amount works
 
 - A month runs on the **previous calendar month's income**: everything received in November is what there is to spend in December.
-- Left to spend = that income minus this month's spending (your share only). Whatever is left at month end is not carried over.
+- Categories marked **Counts as saving** (Savings & Investments by default) are *invested*, not spent.
+- Left to spend = that income − spending (your share only) − set aside. Whatever is left at month end is not carried over.
+- Set aside = the savings target or what's been invested, whichever is more. The target only applies from the current month on.
 - The daily figure also sets aside recurring spending still due this month.
+
+## Budget warnings, repeats and goals
+
+- A budget is flagged when it's over, when recurring entries still due will take it over, when the current pace ends more than 5% over, or at 80% used. Pace needs day 5 and 3 non-recurring entries, and never projects recurring ones.
+- **Log again today** offers entries logged 3+ times in 60 days with the same name and amount.
+- A goal's finish date uses its average over up to six calendar months, leaving out what was saved beforehand. Money added can also be logged as saving; the two are linked and removed together.
 
 ## How net worth works
 
@@ -107,7 +118,8 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 
 ```
 src/data/     store.ts (on-device data + all queries), recurrence.ts (schedule maths), autopost.ts,
-              networth.ts, split.ts, sync.ts, files.ts, github.ts, idb.ts
+              networth.ts, split.ts, budget.ts, people.ts, goals.ts,
+              sync.ts, files.ts, github.ts, idb.ts
 src/          React UI (Vite)
 public/       icons, manifest, service worker (offline)
 ```

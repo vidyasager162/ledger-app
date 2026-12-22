@@ -4,15 +4,18 @@ import { api } from '../api';
 import { isDebt } from '../data/networth';
 import { currentMonth, dateLabel, money, monthLabel, signedMoney } from '../format';
 import { NetWorthChart } from './NetWorthChart';
+import { GoalsCard } from './GoalsCard';
+import type { ToastMsg } from './Toast';
 
 interface Props {
   version: number;
   onAddAccount: () => void;
   onEditAccount: (a: AccountItem) => void;
   onUpdateBalances: () => void;
+  notify: (m: ToastMsg) => void;
 }
 
-export function NetWorthView({ version, onAddAccount, onEditAccount, onUpdateBalances }: Props) {
+export function NetWorthView({ version, onAddAccount, onEditAccount, onUpdateBalances, notify }: Props) {
   const [nw, setNw] = useState<NetWorth | null>(null);
   useEffect(() => {
     let live = true;
@@ -24,8 +27,11 @@ export function NetWorthView({ version, onAddAccount, onEditAccount, onUpdateBal
 
   if (!nw) return <div className="loading">Loading…</div>;
 
+  const goals = <GoalsCard version={version} notify={notify} />;
+
   if (nw.accounts.length === 0) {
     return (
+      <div className="dash">
       <div className="empty big">
         <h2>See what you’re really worth</h2>
         <p>
@@ -35,6 +41,8 @@ export function NetWorthView({ version, onAddAccount, onEditAccount, onUpdateBal
         <button className="btn primary" onClick={onAddAccount}>
           Add your first account
         </button>
+      </div>
+      {goals}
       </div>
     );
   }
@@ -71,6 +79,8 @@ export function NetWorthView({ version, onAddAccount, onEditAccount, onUpdateBal
           {stale && nw.lastUpdated && ' Not updated yet this month.'}
         </p>
       </div>
+
+      {goals}
 
       <div className="card">
         <div className="card-head">

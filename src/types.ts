@@ -36,6 +36,8 @@ export interface Category {
   kind: CategoryKind;
   /** Monthly budget in minor units; null = no budget set. */
   monthlyBudget: number | null;
+  /** Counts as money set aside rather than spent. Unset = the default; read it with isSaving(). */
+  saving?: boolean;
   updatedAt: string;
   /** Computed, never stored. */
   transactionCount?: number;
@@ -175,8 +177,69 @@ export interface NetWorth {
   lastUpdated: string | null;
 }
 
+/** Money that changed hands to even out shared transactions. */
+export interface Settlement {
+  id: string;
+  person: string;
+  /** in: they paid you. out: you paid them. */
+  direction: 'in' | 'out';
+  /** Always positive, in minor units. */
+  amount: number;
+  date: string;
+  updatedAt: string;
+}
+export type SettlementInput = Omit<Settlement, 'id' | 'updatedAt'>;
+
+export interface PersonBalance {
+  key: string;
+  name: string;
+  /** Positive: they owe you. Negative: you owe them. */
+  balance: number;
+  /** Newest first; amounts are signed the same way as the balance. */
+  entries: { id: string; date: string; label: string; amount: number; payment: boolean }[];
+}
+export interface PeopleSummary {
+  people: PersonBalance[];
+  /** Total shares of people who weren't given a name, which can't be tracked. */
+  unnamed: number;
+}
+
+export interface Goal {
+  id: string;
+  name: string;
+  target: number;
+  /** Saved before you started tracking it here. */
+  startAmount: number;
+  deadline: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export type GoalInput = Pick<Goal, 'name' | 'target' | 'startAmount' | 'deadline'>;
+
+/** Money added to (or, if negative, taken out of) a goal. */
+export interface Contribution {
+  id: string;
+  goalId: string;
+  amount: number;
+  date: string;
+  updatedAt: string;
+}
+export interface GoalItem extends Goal {
+  contributions: Contribution[];
+  saved: number;
+  remaining: number;
+  perMonth: number;
+  finishMonth: string | null;
+  neededPerMonth: number | null;
+}
+export type StoredSettlement = Settlement | CategoryTombstone;
+export type StoredGoal = Goal | CategoryTombstone;
+export type StoredContribution = Contribution | CategoryTombstone;
+
 export interface Settings {
   currency: string;
+  /** Minor units to set aside each month; null or unset = no target. */
+  savingsTarget?: number | null;
 }
 export type StoredSettings = Settings & { updatedAt: string };
 
@@ -186,19 +249,32 @@ export interface CategorySpend {
   amount: number;
   count: number;
   budget: number | null;
+  /** The part of `amount` that came from recurring entries. */
+  fixed: number;
+  /** Entries that aren't recurring. */
+  variableCount: number;
+  /** Recurring entries still to come this month. */
+  due: number;
 }
 
-/** All amounts are your share only. */
+/** All amounts are your share only. Spending excludes money put into saving categories. */
 export interface MonthSummary {
   month: string; // YYYY-MM
   totalDebit: number;
   totalCredit: number;
   /** Last month's income: what there is to spend this month. */
   workingAmount: number;
-  /** workingAmount minus this month's spending. Not carried into the next month. */
+  /** Put into saving categories this month. */
+  invested: number;
+  /** Kept out of `left`: the savings target or what's been invested, whichever is more. Past months: just invested. */
+  setAside: number;
+  savingsTarget: number | null;
+  /** workingAmount minus spending and setAside. Not carried into the next month. */
   left: number;
   /** Your share of recurring spending still to come this month (0 for other months). */
   stillDue: number;
+  /** `left` once everything recurring this month has gone out: what's free for day-to-day spending. */
+  free: number;
   /** Other people's part of what you paid this month. */
   othersDebit: number;
   transactionCount: number;
