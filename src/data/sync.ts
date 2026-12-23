@@ -18,7 +18,7 @@ export interface SyncConfig extends RepoRef {
 }
 
 /** Raise this when the app starts syncing a new file, so devices look for it even if the repo hasn't changed. */
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 
 interface SyncCache {
   version?: number;

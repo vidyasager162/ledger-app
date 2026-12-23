@@ -18,6 +18,7 @@ Phone / laptop browser
     ├─ settlements.json             ← payments that settle shared transactions
     ├─ goals.json, contributions.json  ← savings goals and money added to them
     ├─ emis.json                    ← credit card EMI plans
+    ├─ bills.json                   ← credit card bills (their items are transactions)
     └─ transactions/2026-12.json   ← one file per month, one transaction per line
 ```
 
@@ -69,6 +70,15 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 - Deletion markers for these entries are never cleaned up; they stop the rule adding the entry again.
 - Rule changes affect future entries only, and rescheduling or resuming never fills in past dates.
 
+## How credit card bills work
+
+- A bill is a name, a date and an optional statement total. Each item on it is an ordinary transaction with a `bill` link, so categories, budgets, charts, splits and search treat it like any other.
+- Items count on the bill's date and move with it. The transaction list shows them as one expandable row; searching or filtering lists matching items on their own.
+- A card transaction or EMI that's already logged can be ticked onto a bill (`linked`). It counts once, on its own date. Deleting the bill leaves it in place.
+- An item in an income category (refund, cashback) is money back and reduces the bill's sum.
+- If the statement total differs from the items, the row says so. The difference isn't counted as spending.
+- Budget pace and the month-end forecast treat bill items as one-offs, not as a daily habit.
+
 ## How credit card EMIs work
 
 - A plan stores only its terms (amount, rate, months, GST, fee, first date). The schedule is worked out from them in `emi.ts`.
@@ -116,6 +126,7 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 | `name` | What it was: "Swiggy dinner", "December salary" |
 | `amount` | The full amount, in integer minor units (paise), always positive |
 | `split` | Only on shared transactions: `mode` (`equal` / `custom`) and the other `people` with their amounts. Your share is `amount` minus theirs |
+| `bill` | Only on items of a credit card bill: the bill's `id`, plus `linked` if it was logged separately |
 | `type` | `debit` (money out) or `credit` (money in) |
 | `categoryId` | Expense categories for debits, income categories for credits |
 | `date` | Day the money moved (`YYYY-MM-DD`); decides which month file it lives in |

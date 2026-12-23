@@ -746,3 +746,40 @@ code { font: 0.9em ui-monospace, monospace; background: var(--surface-2); paddin
 .emi-schedule .paid td { color: var(--text-2); }
 .emi-schedule .skipped td { color: var(--text-2); text-decoration: line-through; }
 @media (max-width: 360px) { .row-2.keep, .row-2.emi-figures { grid-template-columns: 1fr 1fr; } }
+
+/* ---------- credit card bills ---------- */
+.add-bill { display: inline-block; margin: 0 4px 12px; padding: 6px 0; font-size: 14px; }
+.bill { border-bottom: 1px solid var(--border); }
+.bill:last-child { border-bottom: 0; }
+.bill > .txn { border-bottom: 0; }
+.bill-arrow { font-size: 16px; line-height: 1; transition: transform 0.15s; }
+.bill.open .bill-arrow { transform: rotate(90deg); }
+.bill-missing { color: var(--text); }
+.bill-body { margin: 0 10px 12px; background: var(--surface-2); border-radius: 14px; }
+.bill-body ul { list-style: none; margin: 0; padding: 0; }
+.bill-body .txn-name { font-weight: 500; font-size: 14px; }
+.bill-body .txn-amount { font-weight: 500; font-size: 14px; }
+.bill-body .txn-main { padding-top: 8px; padding-bottom: 8px; }
+.bill-body .txn:last-child { border-bottom: 1px solid var(--border); }
+.bill-edit { margin: 10px; }
+.bill-linked { border: 1px solid var(--border); border-radius: 14px; padding: 10px 12px; }
+.bill-linked summary { cursor: pointer; color: var(--accent); font-weight: 500; font-size: 14px; }
+.bill-linked p { margin: 8px 0; }
+.bill-linked .check { flex: 1; min-width: 0; padding: 8px 0; color: var(--text); }
+.bill-items { list-style: none; margin: 0; padding: 0; }
+.bill-item { display: grid; grid-template-columns: minmax(0, 1fr) 108px 32px; gap: 6px; padding: 10px 0; border-top: 1px solid var(--border); }
+.bill-item:first-child { border-top: 0; padding-top: 0; }
+.bill-item input, .bill-item select { border: 1px solid var(--border); background: var(--field); border-radius: 12px; padding: 8px 10px; min-width: 0; width: 100%; }
+.bill-item .icon-btn { width: 32px; }
+.bill-item .bill-amount { text-align: right; }
+.bill-item .bill-cat.unset { color: var(--text-2); }
+.bill-item .bill-need { grid-column: 2 / -1; align-self: center; }
+.bill-item span.bill-need { text-align: center; }
+.bill-shared { grid-column: 1 / -1; }
+.bill-add { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.modal-actions:has(.bill-status) { flex-wrap: wrap; }
+.bill-status { flex: 1 0 100%; display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+.bill-status .over { color: var(--danger); font-weight: 600; }
+.bill-error { flex: 1 0 100%; margin: 0; }
+/* Keeps the row being typed in clear of the pinned Save bar. */
+.modal:has(.bill-items) { scroll-padding-bottom: 170px; }

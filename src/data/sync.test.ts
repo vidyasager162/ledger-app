@@ -1,7 +1,7 @@
 // End-to-end sync tests: two simulated devices against an in-memory fake of the GitHub API.
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { EmiInput, RecurringInput, Split, TransactionInput } from '../types';
+import type { BillInput, EmiInput, RecurringInput, Split, TransactionInput } from '../types';
 
 
 // ---------- fake GitHub ----------
@@ -1136,5 +1136,106 @@ describe('credit card EMIs', () => {
     await expect(deleteCategory('exp-shopping')).rejects.toThrow(/in use/);
     await deleteCategory('exp-shopping', 'exp-other');
     expect((await emis())[0].categoryId).toBe('exp-other');
+  });
+});
+
+describe('credit card bills', () => {
+  beforeEach(() => at('2026-12-22'));
+  const item = (name: string, amount: number, categoryId: string, over = {}) => ({ id: null, name, amount, categoryId, necessity: null, ...over });
+  const bill = (over: Partial<BillInput> = {}): BillInput => ({
+    name: 'HDFC card', date: '2026-12-20', total: 600000, linked: [],
+    items: [item('Swiggy', 120000, 'exp-food'), item('Myntra', 400000, 'exp-shopping'), item('Cashback', 20000, 'inc-refunds')],
+    ...over,
+  });
+
+  it('each item counts in its own category; the bill adds them up and shows what is missing', async () => {
+    const a = await newDevice();
+    await a.store.api.saveBill(null, bill());
+    const s = await a.store.api.summary('2026-12');
+    expect(s).toMatchObject({ totalDebit: 520000, totalCredit: 20000 });
+    expect(s.byCategory.map((c) => [c.categoryId, c.amount])).toEqual([['exp-shopping', 400000], ['exp-food', 120000]]);
+    const [b] = await a.store.api.bills();
+    expect(b).toMatchObject({ total: 600000, sum: 500000 });
+    expect(b.items.map((t) => [t.name, t.type, t.date, t.paymentMethod])).toEqual([
+      ['Swiggy', 'debit', '2026-12-20', 'credit_card'],
+      ['Myntra', 'debit', '2026-12-20', 'credit_card'],
+      ['Cashback', 'credit', '2026-12-20', 'credit_card'],
+    ]);
+    expect(await a.store.api.transactions({ q: 'hdfc' })).toHaveLength(3);
+    expect(a.store.api.exportCsv()).toContain('HDFC card');
+  });
+
+  it('a bill does not look like a daily habit to budget warnings', async () => {
+    const a = await newDevice();
+    await a.store.api.saveBill(null, bill({ items: [1, 2, 3, 4].map((n) => item(`Food ${n}`, 10000, 'exp-food')) }));
+    expect((await a.store.api.summary('2026-12')).byCategory[0]).toMatchObject({ amount: 40000, fixed: 40000, variableCount: 0 });
+  });
+
+  it('something already logged can be on the bill without counting twice', async () => {
+    const a = await newDevice();
+    const api = a.store.api;
+    const zara = await api.createTransaction(txn({ name: 'Zara', amount: 300000, date: '2026-11-28', paymentMethod: 'credit_card' }));
+    await api.createTransaction(txn({ name: 'Cash lunch', paymentMethod: 'cash' }));
+    await api.createTransaction(txn({ name: 'Old', date: '2026-09-01', paymentMethod: 'credit_card' }));
+    expect((await api.billCandidates('2026-12-20', null)).map((t) => t.name)).toEqual(['Zara']);
+    const b = await api.saveBill(null, bill({ linked: [zara.id] }));
+    expect((await api.bills())[0]).toMatchObject({ sum: 800000, linked: [{ name: 'Zara', date: '2026-11-28' }] });
+    expect((await api.summary('2026-11')).totalDebit).toBe(300000);
+    // Taken by this bill, so no other bill can claim it.
+    expect(await api.billCandidates('2026-12-20', null)).toEqual([]);
+    expect(await api.billCandidates('2026-12-20', b.id)).toHaveLength(1);
+    await expect(api.saveBill(null, bill({ linked: [zara.id] }))).rejects.toThrow(/changed/);
+    const undo = await api.deleteBill(b.id);
+    expect((await api.transactions({ q: 'zara' }))[0].bill).toBeUndefined();
+    expect(await api.bills()).toEqual([]);
+    expect(await api.transactions({ month: '2026-12' })).toHaveLength(1);
+    await undo();
+    expect((await api.bills())[0]).toMatchObject({ sum: 800000 });
+  });
+
+  it('editing changes only what changed, keeps splits and notes, and moves items with the bill date', async () => {
+    const a = await newDevice();
+    const api = a.store.api;
+    const b = await api.saveBill(null, bill());
+    let [swiggy, myntra] = (await api.bills())[0].items;
+    at('2026-12-23');
+    swiggy = await api.updateTransaction(swiggy.id, { ...swiggy, notes: 'team', date: '2026-12-01', split: { mode: 'equal', people: [{ name: 'Asha', amount: 0 }] } });
+    expect(swiggy).toMatchObject({ date: '2026-12-20', bill: { id: b.id } }); // its date follows the bill
+    at('2026-12-24');
+    const keep = (t: typeof swiggy, over = {}) => ({ id: t.id, name: t.name, amount: t.amount, categoryId: t.categoryId, necessity: t.necessity, ...over });
+    await api.saveBill(b.id, bill({ items: [keep(swiggy, { amount: 200000 }), keep(myntra), item('Uber', 5000, 'exp-transport')] }));
+    const [view] = await api.bills();
+    expect(view.items.map((t) => t.name)).toEqual(['Swiggy', 'Myntra', 'Uber']);
+    expect(view.items[0]).toMatchObject({ amount: 200000, notes: 'team', split: { people: [{ name: 'Asha', amount: 100000 }] } });
+    expect(view.items[1].updatedAt).toBe(myntra.updatedAt);
+    await api.saveBill(b.id, bill({ date: '2026-11-30', items: view.items.map((t) => keep(t)) }));
+    expect(await api.transactions({ month: '2026-12' })).toHaveLength(0);
+    expect(await api.transactions({ month: '2026-11' })).toHaveLength(3);
+  });
+
+  it('rejects a bad bill without saving any of it', async () => {
+    const a = await newDevice();
+    for (const bad of [{ name: ' ' }, { date: '2027-01-01' }, { total: 0 }, { items: [] }, { items: [item('Ok', 100, 'exp-food'), item('Bad', 0, 'exp-food')] }, { items: [item('No category', 100, '')] }])
+      await expect(a.store.api.saveBill(null, bill(bad))).rejects.toThrow();
+    expect(await a.store.api.bills()).toEqual([]);
+    expect(await a.store.api.transactions({})).toEqual([]);
+  });
+
+  it('syncs with its items, and survives a device on the previous version', async () => {
+    const a = await newDevice();
+    const zara = await a.store.api.createTransaction(txn({ name: 'Zara', paymentMethod: 'credit_card' }));
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(gh.files()['bills.json']).toBeUndefined();
+    await a.store.api.saveBill(null, bill({ linked: [zara.id] }));
+    await a.sync.syncNow();
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    expect(await b.store.api.bills()).toEqual(await a.store.api.bills());
+    const path = 'transactions/2026-12.json';
+    gh.editFile(path, gh.files()[path].replace(/,"bill":\{[^}]*\}/g, ''));
+    expect(gh.files()[path]).not.toContain('"bill"');
+    for (const d of [b, a]) await d.sync.syncNow();
+    for (const d of [a, b]) expect((await d.store.api.bills())[0]).toMatchObject({ sum: 515000, items: { length: 3 }, linked: { length: 1 } });
+    expect(gh.files()[path]).toContain('"linked":true');
   });
 });

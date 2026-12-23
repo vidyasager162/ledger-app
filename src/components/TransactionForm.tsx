@@ -26,6 +26,8 @@ interface Props {
   onClose: () => void;
   onSaved: (t: Transaction, isNew: boolean) => void;
   onDelete: (t: Transaction) => void;
+  /** Switch to entering a whole credit card bill. */
+  onAddBill: () => void;
 }
 
 const LAST_METHOD_KEY = 'ledger.lastPaymentMethod';
@@ -39,7 +41,7 @@ function readLastMethod(): PaymentMethod {
   }
 }
 
-export function TransactionForm({ initial, preset, categories, onClose, onSaved, onDelete }: Props) {
+export function TransactionForm({ initial, preset, categories, onClose, onSaved, onDelete, onAddBill }: Props) {
   const [type, setType] = useState<TxnType>(initial?.type ?? preset?.type ?? 'debit');
   const [amountText, setAmountText] = useState(initial ? String(initial.amount / 100) : '');
   const [name, setName] = useState(initial?.name ?? '');
@@ -85,6 +87,8 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
+  /** Entered on a credit card bill, so it's dated with the bill. */
+  const onBill = Boolean(initial?.bill && !initial.bill.linked);
   const kind = type === 'debit' ? 'expense' : 'income';
   const options = useMemo(() => categories.filter((c) => c.kind === kind), [categories, kind]);
 
@@ -182,6 +186,12 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
           </button>
         </div>
 
+        {!initial && !preset && (
+          <button type="button" className="link-btn" onClick={onAddBill}>
+            Enter a whole credit card bill instead
+          </button>
+        )}
+
         <div className="segmented" role="radiogroup" aria-label="Direction">
           <button
             type="button"
@@ -262,7 +272,7 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
           </label>
           <label className="field">
             <span>Date</span>
-            <input type="date" value={date} max={todayISO()} onChange={(e) => setDate(e.target.value)} />
+            <input type="date" value={date} max={todayISO()} disabled={onBill} onChange={(e) => setDate(e.target.value)} />
           </label>
         </div>
 
@@ -304,8 +314,11 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
           </fieldset>
         )}
 
+        {onBill && <p className="muted small rec-hint">Part of a credit card bill, so it keeps the bill’s date.</p>}
+        {initial?.bill?.linked && <p className="muted small rec-hint">Also ticked on a credit card bill. It counts once, on its own date.</p>}
+
         {initial ? (
-          isScheduledTxnId(initial.id) && (
+          !onBill && isScheduledTxnId(initial.id) && (
             <p className="muted small rec-hint">↻ Part of {isEmiTxnId(initial.id) ? 'an EMI plan' : 'a recurring transaction'}. Changes here affect only this entry.</p>
           )
         ) : (

@@ -9,6 +9,7 @@
 //   goals.json                savings goals
 //   contributions.json        money added to those goals
 //   emis.json                 credit card EMI plans (only once there is one)
+//   bills.json                credit card bills; their items are transactions
 //   transactions/2026-12.json  one file per month, one transaction per line
 //
 // Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
@@ -20,6 +21,7 @@ import {
   FREQUENCIES,
   type StoredAccount,
   type StoredBalance,
+  type StoredBill,
   type StoredCategory,
   type StoredContribution,
   type StoredEmi,
@@ -46,6 +48,7 @@ export const SETTLEMENTS_PATH = 'settlements.json';
 export const GOALS_PATH = 'goals.json';
 export const CONTRIBUTIONS_PATH = 'contributions.json';
 export const EMIS_PATH = 'emis.json';
+export const BILLS_PATH = 'bills.json';
 const FIXED_PATHS = [
   CATEGORIES_PATH,
   SETTINGS_PATH,
@@ -56,6 +59,7 @@ const FIXED_PATHS = [
   GOALS_PATH,
   CONTRIBUTIONS_PATH,
   EMIS_PATH,
+  BILLS_PATH,
 ];
 export const isLedgerPath = (p: string) => FIXED_PATHS.includes(p) || MONTH_PATH_RE.test(p);
 
@@ -78,6 +82,7 @@ function txnLine(t: StoredTxn) {
     tags: t.tags,
     notes: t.notes,
     split: t.split, // left out of the file when undefined
+    bill: t.bill,
     createdAt: t.createdAt,
     updatedAt: t.updatedAt,
   });
@@ -165,6 +170,11 @@ function emiLine(e: StoredEmi) {
   });
 }
 
+function billLine(b: StoredBill) {
+  if ('deleted' in b) return JSON.stringify({ id: b.id, deleted: true, updatedAt: b.updatedAt });
+  return JSON.stringify({ id: b.id, name: b.name, date: b.date, total: b.total, createdAt: b.createdAt, updatedAt: b.updatedAt });
+}
+
 const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
 
 function serializeMonth(month: string, records: StoredTxn[]) {
@@ -217,6 +227,7 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
   if (data.contributions.size || existingPaths.includes(CONTRIBUTIONS_PATH))
     files.set(CONTRIBUTIONS_PATH, serializeList('contributions', data.contributions.values(), contributionLine));
   if (data.emis.size || existingPaths.includes(EMIS_PATH)) files.set(EMIS_PATH, serializeList('emis', data.emis.values(), emiLine));
+  if (data.bills.size || existingPaths.includes(BILLS_PATH)) files.set(BILLS_PATH, serializeList('bills', data.bills.values(), billLine));
   const byMonth = new Map<string, StoredTxn[]>();
   for (const p of existingPaths) {
     const m = p.match(MONTH_PATH_RE);
@@ -243,6 +254,7 @@ export type ParsedFile =
   | { kind: 'goals'; records: StoredGoal[] }
   | { kind: 'contributions'; records: StoredContribution[] }
   | { kind: 'emis'; records: StoredEmi[] }
+  | { kind: 'bills'; records: StoredBill[] }
   | { kind: 'settings'; settings: StoredSettings };
 
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -266,6 +278,7 @@ function validTxn(r: any): StoredTxn | null {
     tags: Array.isArray(r.tags) ? r.tags.filter(str) : [],
     notes: str(r.notes) ? r.notes : '',
     ...(split ? { split } : {}),
+    ...(str(r.bill?.id) ? { bill: { id: r.bill.id, ...(r.bill.linked === true ? { linked: true as const } : {}) } } : {}),
     createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
     updatedAt: r.updatedAt,
   };
@@ -377,6 +390,20 @@ function validEmi(r: any): StoredEmi | null {
   };
 }
 
+function validBill(r: any): StoredBill | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  if (!str(r.name) || !str(r.date) || !isRealDate(r.date)) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    date: r.date,
+    total: positive(r.total) ? r.total : null,
+    createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
 /** Returns null if the file can't be understood; the caller must then leave it untouched. */
 export function parseFile(path: string, text: string): ParsedFile | null {
   let json: any;
@@ -417,6 +444,10 @@ export function parseFile(path: string, text: string): ParsedFile | null {
     if (!Array.isArray(json?.emis)) return null;
     return { kind: 'emis', records: json.emis.map(validEmi).filter(Boolean) };
   }
+  if (path === BILLS_PATH) {
+    if (!Array.isArray(json?.bills)) return null;
+    return { kind: 'bills', records: json.bills.map(validBill).filter(Boolean) };
+  }
   if (path === SETTINGS_PATH) {
     if (!str(json?.currency) || !str(json?.updatedAt)) return null;
     const target = positive(json.savingsTarget) || json.savingsTarget === null ? { savingsTarget: json.savingsTarget } : {};
@@ -436,7 +467,7 @@ function newer<T extends { updatedAt: string }>(a: T, b: T): T {
   if (a.updatedAt !== b.updatedAt) return a.updatedAt > b.updatedAt ? a : b;
   // A device still running an older version drops fields it doesn't know, without touching updatedAt.
   // Prefer the copy that still has them, so nothing is lost while devices update.
-  for (const field of ['split', 'saving', 'savingsTarget']) if (field in a !== field in b) return field in a ? a : b;
+  for (const field of ['split', 'bill', 'saving', 'savingsTarget']) if (field in a !== field in b) return field in a ? a : b;
   return JSON.stringify(a) >= JSON.stringify(b) ? a : b;
 }
 
@@ -477,6 +508,7 @@ export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
     data.goals,
     data.contributions,
     data.emis,
+    data.bills,
   ] as Map<string, { deleted?: true; updatedAt: string }>[]) {
     for (const [id, r] of map) {
       // A deleted recurring entry or EMI keeps its tombstone for good: it's what stops it being re-added.
@@ -505,6 +537,7 @@ The app keeps its own copy on each device and commits here whenever something ch
 - \`settlements.json\`: payments between you and people you share with (\`in\` = they paid you)
 - \`goals.json\`, \`contributions.json\`: savings goals and the money added to them
 - \`emis.json\`: credit card EMI plans; each instalment is a transaction whose id starts with \`emi:\`
+- \`bills.json\`: credit card bills; a transaction with \`bill\` is an item of that bill (\`linked\` = logged separately, on its own date)
 - \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
 
 ## Conventions

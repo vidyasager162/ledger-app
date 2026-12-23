@@ -9,6 +9,9 @@ import {
   type Account,
   type AccountInput,
   type Balance,
+  type Bill,
+  type BillInput,
+  type BillView,
   type Category,
   type CategoryInput,
   type CategorySpend,
@@ -33,6 +36,7 @@ import {
   type SettlementInput,
   type StoredAccount,
   type StoredBalance,
+  type StoredBill,
   type StoredCategory,
   type StoredContribution,
   type StoredEmi,
@@ -65,6 +69,7 @@ export interface LedgerData {
   goals: Map<string, StoredGoal>;
   contributions: Map<string, StoredContribution>;
   emis: Map<string, StoredEmi>;
+  bills: Map<string, StoredBill>;
   settings: StoredSettings;
 }
 
@@ -83,6 +88,8 @@ interface PersistedData {
   contributions?: StoredContribution[];
   /** Absent in data saved before EMIs existed. */
   emis?: StoredEmi[];
+  /** Absent in data saved before credit card bills existed. */
+  bills?: StoredBill[];
   settings: StoredSettings;
 }
 
@@ -142,6 +149,7 @@ function freshData(): LedgerData {
     goals: new Map(),
     contributions: new Map(),
     emis: new Map(),
+    bills: new Map(),
     settings: { currency: 'INR', updatedAt: EPOCH },
   };
 }
@@ -159,6 +167,7 @@ export async function initStore() {
         goals: new Map((saved.goals ?? []).map((g) => [g.id, g])),
         contributions: new Map((saved.contributions ?? []).map((c) => [c.id, c])),
         emis: new Map((saved.emis ?? []).map((e) => [e.id, e])),
+        bills: new Map((saved.bills ?? []).map((b) => [b.id, b])),
         settings: saved.settings,
       }
     : freshData();
@@ -184,6 +193,7 @@ async function persist() {
     goals: [...data.goals.values()],
     contributions: [...data.contributions.values()],
     emis: [...data.emis.values()],
+    bills: [...data.bills.values()],
     settings: data.settings,
   };
   await idbSet('data', out);
@@ -226,6 +236,14 @@ const liveSettlements = () => [...data.settlements.values()].filter((s): s is Se
 const liveGoals = () => [...data.goals.values()].filter((g): g is Goal => !('deleted' in g));
 const liveContributions = () => [...data.contributions.values()].filter((c): c is Contribution => !('deleted' in c));
 const liveEmis = () => [...data.emis.values()].filter((e): e is EmiPlan => !('deleted' in e));
+const liveBills = () => [...data.bills.values()].filter((b): b is Bill => !('deleted' in b));
+/** The bill a transaction is on, if that bill still exists. */
+function billOf(t: Transaction): Bill | undefined {
+  const b = t.bill && data.bills.get(t.bill.id);
+  return b && !('deleted' in b) ? b : undefined;
+}
+/** Entered as part of a bill, rather than logged on its own and linked to one. */
+const isBillItem = (t: Transaction) => Boolean(t.bill && !t.bill.linked && billOf(t));
 const savingIds = () => new Set(liveCats().filter(isSaving).map((c) => c.id));
 
 function checkPastDate(date: string) {
@@ -496,7 +514,8 @@ export const api = {
             t.name.toLowerCase().includes(q) ||
             t.notes.toLowerCase().includes(q) ||
             t.tags.some((tag) => tag.includes(q.replace(/^#/, ''))) ||
-            t.split?.people.some((p) => p.name.toLowerCase().includes(q))),
+            t.split?.people.some((p) => p.name.toLowerCase().includes(q)) ||
+            billOf(t)?.name.toLowerCase().includes(q)),
       )
       .sort(byNewest);
   },
@@ -514,6 +533,7 @@ export const api = {
     const existing = data.transactions.get(id);
     if (!existing || !isLiveTxn(existing)) throw new Error('Transaction not found');
     const t: Transaction = tidy({ ...existing, ...validateTxn(input), updatedAt: nowISO() });
+    if (isBillItem(existing)) t.date = existing.date; // follows the bill
     data.transactions.set(id, t);
     await commit(true);
     return t;
@@ -645,6 +665,123 @@ export const api = {
   async repeatToday(t: Transaction): Promise<Transaction> {
     const { name, amount, type, categoryId, paymentMethod, necessity, tags } = t;
     return api.createTransaction({ name, amount, type, categoryId, paymentMethod, necessity, tags, notes: '', date: todayISO() });
+  },
+
+  // ----- credit card bills -----
+
+  /** Newest first. */
+  async bills(): Promise<BillView[]> {
+    const txns = liveTxns().filter((t) => t.bill);
+    return liveBills()
+      .map((b) => {
+        const mine = txns.filter((t) => t.bill!.id === b.id);
+        return {
+          ...b,
+          items: mine.filter((t) => !t.bill!.linked).sort((x, y) => x.createdAt.localeCompare(y.createdAt)),
+          linked: mine.filter((t) => t.bill!.linked).sort((x, y) => x.date.localeCompare(y.date)),
+          sum: mine.reduce((a, t) => a + (t.type === 'debit' ? t.amount : -t.amount), 0),
+        };
+      })
+      .sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt));
+  },
+
+  /** Card transactions already logged in the 60 days up to a bill, that aren't on another bill. */
+  async billCandidates(date: string, billId: string | null): Promise<Transaction[]> {
+    if (!isRealDate(date)) return [];
+    const since = addDays(date, -60);
+    return liveTxns()
+      .filter((t) => {
+        const on = billOf(t);
+        if (on) return on.id === billId && Boolean(t.bill!.linked);
+        return t.paymentMethod === 'credit_card' && t.date >= since && t.date <= date;
+      })
+      .sort(byNewest);
+  },
+
+  /** Create (id null) or edit a bill together with its items. Nothing is saved unless everything is valid. */
+  async saveBill(id: string | null, input: BillInput): Promise<Bill> {
+    const name = input.name.trim();
+    if (!name) throw new Error('Give the bill a name, e.g. your card’s name');
+    if (name.length > 60) throw new Error('Name is too long');
+    checkPastDate(input.date);
+    if (input.total !== null && (!Number.isInteger(input.total) || input.total <= 0)) throw new Error('Check the bill total');
+    if (!input.items.length && !input.linked.length) throw new Error('Add at least one item');
+    const existing = id ? liveBills().find((b) => b.id === id) : undefined;
+    if (id && !existing) throw new Error('Bill not found');
+
+    const now = Date.now();
+    const ts = new Date(now).toISOString();
+    const bill: Bill = { id: existing?.id ?? newId(), name, date: input.date, total: input.total, createdAt: existing?.createdAt ?? ts, updatedAt: ts };
+    const current = existing ? liveTxns().filter((t) => t.bill?.id === bill.id) : [];
+    const own = new Map(current.filter((t) => !t.bill!.linked).map((t) => [t.id, t]));
+    const writes: StoredTxn[] = [];
+
+    input.items.forEach((item, index) => {
+      const base = item.id ? own.get(item.id) : undefined;
+      if (item.id && !base) throw new Error('One of these items was removed on another device. Close and reopen the bill.');
+      const cat = data.categories.get(item.categoryId);
+      const v = validateTxn({
+        name: item.name,
+        amount: item.amount,
+        type: cat && isLiveCat(cat) && cat.kind === 'income' ? 'credit' : 'debit',
+        categoryId: item.categoryId,
+        date: bill.date,
+        necessity: item.necessity,
+        // Details that are set on the item itself, not in the bill form.
+        paymentMethod: base?.paymentMethod ?? 'credit_card',
+        notes: base?.notes ?? '',
+        tags: base?.tags ?? [],
+        split: base?.split,
+      });
+      if (base) {
+        own.delete(base.id);
+        const next = tidy({ ...base, ...v });
+        if (JSON.stringify(next) !== JSON.stringify(base)) writes.push({ ...next, updatedAt: ts });
+      } else {
+        // A millisecond apart, so items keep the order they were typed in.
+        writes.push(tidy({ id: newId(), ...v, bill: { id: bill.id }, createdAt: new Date(now + index).toISOString(), updatedAt: ts }));
+      }
+    });
+    for (const t of own.values()) writes.push({ id: t.id, date: t.date, deleted: true, updatedAt: ts });
+
+    const linked = new Set(input.linked);
+    for (const t of current) {
+      if (!t.bill!.linked) continue;
+      if (!linked.delete(t.id)) {
+        const { bill: _bill, ...rest } = t;
+        writes.push({ ...rest, updatedAt: ts });
+      }
+    }
+    for (const txnId of linked) {
+      const t = data.transactions.get(txnId);
+      if (!t || !isLiveTxn(t) || billOf(t)) throw new Error('One of the ticked transactions has changed. Close and reopen the bill.');
+      writes.push({ ...t, bill: { id: bill.id, linked: true }, updatedAt: ts });
+    }
+
+    data.bills.set(bill.id, bill);
+    for (const t of writes) data.transactions.set(t.id, t);
+    await commit(true);
+    return bill;
+  },
+
+  /** Deletes a bill and the items entered on it; linked transactions stay. Returns a function that puts it all back. */
+  async deleteBill(id: string): Promise<() => Promise<void>> {
+    const bill = liveBills().find((b) => b.id === id);
+    if (!bill) return async () => {};
+    const mine = liveTxns().filter((t) => t.bill?.id === id);
+    const ts = nowISO();
+    for (const t of mine) {
+      const { bill: ref, ...rest } = t;
+      data.transactions.set(t.id, ref!.linked ? { ...rest, updatedAt: ts } : { id: t.id, date: t.date, deleted: true, updatedAt: ts });
+    }
+    data.bills.set(id, { id, deleted: true, updatedAt: ts });
+    await commit(true);
+    return async () => {
+      const now = nowISO();
+      data.bills.set(id, { ...bill, updatedAt: now });
+      for (const t of mine) data.transactions.set(t.id, { ...t, updatedAt: now });
+      await commit(true);
+    };
   },
 
   // ----- EMIs -----
@@ -942,7 +1079,8 @@ export const api = {
         .filter((c) => c.kind === kind && !saving.has(c.id))
         .map((c) => {
           const mine = list.filter((t) => t.categoryId === c.id);
-          const fixed = mine.filter((t) => isScheduledTxnId(t.id));
+          // A bill lands on one day but covers a month, so it says nothing about the daily pace.
+          const fixed = mine.filter((t) => isScheduledTxnId(t.id) || isBillItem(t));
           return {
             categoryId: c.id,
             name: c.name,
@@ -1086,11 +1224,11 @@ export const api = {
     };
     const sharedWith = (t: Transaction) =>
       t.split?.people.map((p, i) => `${personLabel(p, i)}: ${(p.amount / 100).toFixed(2)}`).join('; ') ?? '';
-    const header = ['date', 'name', 'type', 'amount', 'category', 'payment_method', 'necessity', 'tags', 'notes', 'my_share', 'shared_with'];
+    const header = ['date', 'name', 'type', 'amount', 'category', 'payment_method', 'necessity', 'tags', 'notes', 'my_share', 'shared_with', 'card_bill'];
     const rows = liveTxns()
       .sort((a, b) => a.date.localeCompare(b.date) || a.createdAt.localeCompare(b.createdAt))
       .map((t) =>
-        [t.date, t.name, t.type, (t.amount / 100).toFixed(2), catName.get(t.categoryId) ?? '', t.paymentMethod, t.necessity, t.tags.join(' '), t.notes, (myShare(t) / 100).toFixed(2), sharedWith(t)]
+        [t.date, t.name, t.type, (t.amount / 100).toFixed(2), catName.get(t.categoryId) ?? '', t.paymentMethod, t.necessity, t.tags.join(' '), t.notes, (myShare(t) / 100).toFixed(2), sharedWith(t), billOf(t)?.name ?? '']
           .map(esc)
           .join(','),
       );

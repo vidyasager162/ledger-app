@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type ReactElement } from 'react';
-import type { AccountItem, Category, RecurringItem, Transaction, TxnType } from './types';
+import type { AccountItem, BillView, Category, RecurringItem, Transaction, TxnType } from './types';
 import { api } from './api';
 import { currentMonth, money, monthLabel, setCurrency, shiftMonth } from './format';
 import { Logo } from './components/Logo';
@@ -13,6 +13,7 @@ import { subscribe } from './data/store';
 import { myShare } from './data/split';
 import { onAutoPosted } from './data/autopost';
 import { RecurringView } from './components/RecurringView';
+import { BillForm } from './components/BillForm';
 import { RecurringForm } from './components/RecurringForm';
 import { NetWorthView } from './components/NetWorthView';
 import { AccountForm } from './components/AccountForm';
@@ -64,6 +65,7 @@ export function App() {
   const [editingRule, setEditingRule] = useState<RecurringItem | 'new' | null>(null);
   const [preset, setPreset] = useState<{ type: TxnType; date: string; categoryId: string } | null>(null);
   const [editingAccount, setEditingAccount] = useState<AccountItem | 'new' | null>(null);
+  const [editingBill, setEditingBill] = useState<BillView | 'new' | null>(null);
   const [updatingBalances, setUpdatingBalances] = useState(false);
   const [version, setVersion] = useState(0); // bump to make views refetch
   const [toast, setToast] = useState<ToastMsg | null>(null);
@@ -243,6 +245,7 @@ export function App() {
             onEdit={(t) => setEditing(t)}
             onDelete={onDeleted}
             onAdd={() => setEditing('new')}
+            onEditBill={setEditingBill}
           />
         )}
         {tab === 'recurring' && (
@@ -308,9 +311,27 @@ export function App() {
             setPreset(null);
           }}
           onSaved={onSaved}
+          onAddBill={() => {
+            setEditing(null);
+            setEditingBill('new');
+          }}
           onDelete={(t) => {
             setEditing(null);
             onDeleted(t);
+          }}
+        />
+      )}
+
+      {editingBill && (
+        <BillForm
+          initial={editingBill === 'new' ? null : editingBill}
+          categories={categories}
+          onClose={() => setEditingBill(null)}
+          onSaved={(name, isNew) => setToast({ text: `${isNew ? 'Added' : 'Updated'} “${name}” bill` })}
+          onDelete={async (b) => {
+            setEditingBill(null);
+            const undo = await api.deleteBill(b.id);
+            setToast({ text: `Deleted “${b.name}” bill and its items`, action: { label: 'Undo', run: undo } });
           }}
         />
       )}

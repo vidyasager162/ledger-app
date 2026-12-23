@@ -74,11 +74,52 @@ export interface Transaction {
   tags: string[];
   /** Present only when shared; your share is `amount` minus everyone here. */
   split?: Split;
+  /**
+   * The credit card bill this is an item of. `linked` = it was already logged on its own (or by an EMI):
+   * it keeps its own date and is counted there, and the bill only refers to it.
+   */
+  bill?: { id: string; linked?: true };
   createdAt: string;
   updatedAt: string;
 }
 
-export type TransactionInput = Omit<Transaction, 'id' | 'createdAt' | 'updatedAt'>;
+export type TransactionInput = Omit<Transaction, 'id' | 'bill' | 'createdAt' | 'updatedAt'>;
+
+/** A credit card bill. Its items are ordinary transactions that point to it. */
+export interface Bill {
+  id: string;
+  name: string;
+  date: string;
+  /** Total on the statement, to check the items against; null = not entered. */
+  total: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface BillItemInput {
+  /** null = a new item. */
+  id: string | null;
+  name: string;
+  amount: number;
+  /** An income category makes it money back (a refund or cashback). */
+  categoryId: string;
+  necessity: Necessity | null;
+}
+export interface BillInput {
+  name: string;
+  date: string;
+  total: number | null;
+  items: BillItemInput[];
+  /** Ids of already logged transactions that are on this bill. */
+  linked: string[];
+}
+export interface BillView extends Bill {
+  /** Entered on the bill, in order. Counted on the bill's date. */
+  items: Transaction[];
+  /** Already logged. Counted on their own dates. */
+  linked: Transaction[];
+  /** Everything on the bill at full amounts, less money back. */
+  sum: number;
+}
 
 export const FREQUENCIES = ['weekly', 'monthly', 'quarterly', 'yearly'] as const;
 export type Frequency = (typeof FREQUENCIES)[number];
@@ -151,6 +192,7 @@ export interface EmiPlan {
 }
 export type EmiInput = Omit<EmiPlan, 'id' | 'postFrom' | 'closedOn' | 'createdAt' | 'updatedAt'>;
 export type StoredEmi = EmiPlan | CategoryTombstone;
+export type StoredBill = Bill | CategoryTombstone;
 
 export interface Instalment {
   /** 1-based. */

@@ -47,7 +47,9 @@ export function Dashboard({ month, version, onAdd, onManageBudgets, onManageRecu
   const isCurrent = month === currentMonth();
   const dayOfMonth = isCurrent ? new Date().getDate() : s.daily.length;
   const avgPerDay = dayOfMonth ? s.totalDebit / dayOfMonth : 0;
-  const projected = isCurrent ? Math.round(avgPerDay * s.daily.length) : null;
+  // Recurring entries, EMIs and card bills land once; only day-to-day spending is projected forward.
+  const fixed = s.byCategory.reduce((a, c) => a + c.fixed, 0);
+  const projected = isCurrent ? Math.round(fixed + s.stillDue + ((s.totalDebit - fixed) / dayOfMonth) * s.daily.length) : null;
   const delta = s.previousMonthDebit > 0 ? ((s.totalDebit - s.previousMonthDebit) / s.previousMonthDebit) * 100 : null;
 
   const day = isCurrent ? dayOfMonth : null;
