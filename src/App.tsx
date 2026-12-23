@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactElement } from 'react';
 import type { AccountItem, Category, RecurringItem, Transaction, TxnType } from './types';
 import { api } from './api';
 import { currentMonth, money, monthLabel, setCurrency, shiftMonth } from './format';
+import { Logo } from './components/Logo';
 import { Dashboard } from './components/Dashboard';
 import { TransactionList } from './components/TransactionList';
 import { TransactionForm } from './components/TransactionForm';
@@ -161,11 +162,8 @@ export function App() {
     <div className="shell">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark" aria-hidden>
-            <svg viewBox="0 0 32 32" width="22" height="22">
-              <rect width="32" height="32" rx="8" fill="var(--accent)" />
-              <path d="M10 9v14h12" stroke="white" strokeWidth="3" fill="none" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
+          <span className="brand-mark">
+            <Logo />
           </span>
           Ledger
         </div>

@@ -3,7 +3,7 @@
 // - Built assets (hashed filenames, never change): cache first.
 // - GitHub API calls are never cached; the app's own sync handles being offline.
 
-const CACHE = 'ledger-shell-v1';
+const CACHE = 'ledger-shell-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(['./', './index.html', './manifest.webmanifest'])));

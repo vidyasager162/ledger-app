@@ -14,6 +14,7 @@ import {
   type TxnType,
 } from '../types';
 import { api, previewNext } from '../api';
+import { SHEET_OPENED } from './Sheet';
 import { SplitEditor, fromDraft, toDraft } from './SplitEditor';
 import { addDays, describeSchedule, isRealDate, occurrences } from '../data/recurrence';
 import { futureLabel, parseAmount, todayISO } from '../format';
@@ -97,6 +98,7 @@ export function RecurringForm({ initial, categories, onClose, onSaved, onDelete 
   submitRef.current = submit;
 
   useEffect(() => {
+    window.dispatchEvent(new Event(SHEET_OPENED));
     if (!initial) amountRef.current?.focus();
     const prev = document.body.style.overflow;
     document.body.style.overflow = 'hidden';

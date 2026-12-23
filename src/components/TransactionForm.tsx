@@ -12,6 +12,7 @@ import {
   type TxnType,
 } from '../types';
 import { api, type Suggestion } from '../api';
+import { SHEET_OPENED } from './Sheet';
 import { SplitEditor, fromDraft, toDraft } from './SplitEditor';
 import { describeSchedule, isRecurringTxnId } from '../data/recurrence';
 import { money, parseAmount, todayISO } from '../format';
@@ -58,6 +59,7 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
   const nameRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
+    window.dispatchEvent(new Event(SHEET_OPENED));
     api.suggestions().then(setSuggestions).catch(() => {});
     if (!initial) amountRef.current?.focus();
     // Stop the page behind the sheet from scrolling on phones.
