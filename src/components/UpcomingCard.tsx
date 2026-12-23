@@ -1,15 +1,14 @@
 import { useEffect, useState } from 'react';
-import type { RecurringRule } from '../types';
-import { api } from '../api';
+import { api, type UpcomingItem } from '../api';
 import { myShare, othersShare } from '../data/split';
 import { futureLabel, money } from '../format';
 
 const DAYS = 30;
 const SHOWN = 5;
 
-/** Recurring entries due in the next 30 days. Renders nothing when there are none. */
+/** Recurring entries and EMIs due in the next 30 days. Renders nothing when there are none. */
 export function UpcomingCard({ version, onManage }: { version: number; onManage: () => void }) {
-  const [items, setItems] = useState<{ rule: RecurringRule; date: string }[]>([]);
+  const [items, setItems] = useState<UpcomingItem[]>([]);
   useEffect(() => {
     let live = true;
     api.upcoming(DAYS).then((r) => live && setItems(r));

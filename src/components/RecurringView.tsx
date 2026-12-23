@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
-import type { Category, RecurringItem } from '../types';
+import type { Category, EmiItem, RecurringItem, Transaction } from '../types';
 import { api } from '../api';
 import { myShare } from '../data/split';
 import { describeSchedule, monthlyEquivalent } from '../data/recurrence';
 import { futureLabel, money, todayISO } from '../format';
+import { EmiCard } from './EmiCard';
+import type { ToastMsg } from './Toast';
 
 interface Props {
   version: number;
   categories: Category[];
   onEdit: (r: RecurringItem) => void;
   onAdd: () => void;
+  notify: (m: ToastMsg) => void;
+  onEmiSaved: (name: string, isNew: boolean, posted: Transaction[]) => void;
 }
 
 function status(r: RecurringItem) {
@@ -18,11 +22,16 @@ function status(r: RecurringItem) {
   return r.endDate && r.endDate <= todayISO() ? 'Ended' : 'No more dates';
 }
 
-export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
+export function RecurringView({ version, categories, onEdit, onAdd, notify, onEmiSaved }: Props) {
   const [items, setItems] = useState<RecurringItem[] | null>(null);
+  const [emis, setEmis] = useState<EmiItem[]>([]);
   useEffect(() => {
     let live = true;
-    api.recurring().then((r) => live && setItems(r));
+    Promise.all([api.recurring(), api.emis()]).then(([r, e]) => {
+      if (!live) return;
+      setItems(r);
+      setEmis(e);
+    });
     return () => {
       live = false;
     };
@@ -30,8 +39,11 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
 
   if (!items) return <div className="loading">Loading…</div>;
 
-  if (items.length === 0) {
+  const emiCard = <EmiCard items={emis} categories={categories} notify={notify} onPosted={onEmiSaved} />;
+
+  if (items.length === 0 && emis.length === 0) {
     return (
+      <section className="dash">
       <div className="empty big">
         <h2>Nothing repeats yet</h2>
         <p>Set up rent, subscriptions, SIPs or salary once, and Ledger adds each one on the day it’s due.</p>
@@ -39,12 +51,15 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
           Add a recurring transaction
         </button>
       </div>
+      {emiCard}
+      </section>
     );
   }
 
   const active = items.filter((r) => r.nextDate);
   const perMonth = (type: 'debit' | 'credit') =>
     active.filter((r) => r.type === type).reduce((a, r) => a + monthlyEquivalent(myShare(r), r.frequency), 0);
+  const emiPerMonth = emis.reduce((a, e) => a + (e.next?.total ?? 0), 0);
   const uneven = active.some((r) => r.frequency !== 'monthly');
   const shared = active.some((r) => r.split);
   const catName = new Map(categories.map((c) => [c.id, c.name]));
@@ -54,7 +69,7 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
       <div className="tiles rec-tiles">
         <div className="tile">
           <div className="tile-label">Going out per month</div>
-          <div className="tile-value">{money(perMonth('debit'), { short: true })}</div>
+          <div className="tile-value">{money(perMonth('debit') + emiPerMonth, { short: true })}</div>
         </div>
         <div className="tile">
           <div className="tile-label">Coming in per month</div>
@@ -68,6 +83,7 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
         </p>
       )}
 
+      {items.length > 0 && (
       <ul className="txn-list">
         {items.map((r) => (
           <li key={r.id} className={r.nextDate ? 'txn' : 'txn inactive'}>
@@ -90,8 +106,10 @@ export function RecurringView({ version, categories, onEdit, onAdd }: Props) {
           </li>
         ))}
       </ul>
+      )}
+      {emiCard}
       <p className="muted small rec-note">
-        Entries are added when you open Ledger, dated on the day they were due.
+        Entries and EMIs are added when you open Ledger, dated on the day they were due.
       </p>
     </section>
   );

@@ -21,11 +21,14 @@ export function addDays(date: string, n: number) {
 
 /** The nth occurrence. Always counted from the anchor, so 31 Jan gives 28 Feb and then 31 Mar. */
 function nth(anchor: string, frequency: Frequency, n: number) {
-  if (frequency === 'weekly') return addDays(anchor, 7 * n);
+  return frequency === 'weekly' ? addDays(anchor, 7 * n) : monthsAfter(anchor, n * MONTH_STEP[frequency]);
+}
+
+/** Same day `n` months on, or that month's last day if it's shorter. */
+export function monthsAfter(anchor: string, n: number) {
   const [y, m, d] = parts(anchor);
-  const month = m - 1 + n * MONTH_STEP[frequency];
-  const lastDay = new Date(Date.UTC(y, month + 1, 0)).getUTCDate();
-  return iso(y, month, Math.min(d, lastDay));
+  const lastDay = new Date(Date.UTC(y, m + n, 0)).getUTCDate();
+  return iso(y, m - 1 + n, Math.min(d, lastDay));
 }
 
 type Schedule = Pick<RecurringRule, 'startDate' | 'frequency' | 'endDate'>;
@@ -61,6 +64,8 @@ export const occurrenceId = (ruleId: string, date: string, frequency: Frequency)
   `${PREFIX}${ruleId}:${periodKey(date, frequency)}`;
 
 export const isRecurringTxnId = (id: string) => id.startsWith(PREFIX);
+/** Added on a schedule: by a recurring rule or an EMI plan. */
+export const isScheduledTxnId = (id: string) => /^(rec|emi):/.test(id);
 
 /** Average cost per month in minor units, for comparing weekly and yearly items. */
 export function monthlyEquivalent(amount: number, frequency: Frequency) {

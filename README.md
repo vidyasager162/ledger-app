@@ -17,6 +17,7 @@ Phone / laptop browser
     ├─ balances.json                ← the balances you record for them
     ├─ settlements.json             ← payments that settle shared transactions
     ├─ goals.json, contributions.json  ← savings goals and money added to them
+    ├─ emis.json                    ← credit card EMI plans
     └─ transactions/2026-12.json   ← one file per month, one transaction per line
 ```
 
@@ -68,6 +69,16 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 - Deletion markers for these entries are never cleaned up; they stop the rule adding the entry again.
 - Rule changes affect future entries only, and rescheduling or resuming never fills in past dates.
 
+## How credit card EMIs work
+
+- A plan stores only its terms (amount, rate, months, GST, fee, first date). The schedule is worked out from them in `emi.ts`.
+- **Reducing:** interest each month on the principal still owed. **Flat:** interest on the full amount for the whole period, spread evenly; the app shows the equivalent reducing rate. **No-cost:** the EMIs add up to the price, and the interest hidden inside them still attracts GST.
+- Each instalment is one transaction (principal + interest + GST, with the breakdown in its notes), id `emi:<plan>:<number>`. The processing fee plus its GST is a separate entry, `emi:<plan>:fee`, dated with the first EMI.
+- They're added like recurring entries: when the app is open, at most once on any device, and never again once edited or deleted.
+- Editing a plan changes only EMIs not added yet. Closing early stops the rest and can log the closing payment.
+- Amounts are rounded to the paisa each month. Banks round slightly differently, so an entry may be off by a little; edit it to match the statement.
+- What's still owed isn't added to net worth, which comes only from balances you enter.
+
 ## How sharing works
 
 - Every total, chart and budget counts only your share. The full amount stays on the transaction.
@@ -118,7 +129,7 @@ See [src/data/files.ts](src/data/files.ts) for the file format and [src/data/syn
 
 ```
 src/data/     store.ts (on-device data + all queries), recurrence.ts (schedule maths), autopost.ts,
-              networth.ts, split.ts, budget.ts, people.ts, goals.ts,
+              networth.ts, split.ts, budget.ts, people.ts, goals.ts, emi.ts,
               sync.ts, files.ts, github.ts, idb.ts
 src/          React UI (Vite)
 public/       icons, manifest, service worker (offline)

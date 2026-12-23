@@ -12,7 +12,7 @@ import { dayLabel, money } from '../format';
 import { exportCsv } from '../download';
 import { isSaving } from '../data/budget';
 import { myShare, othersShare } from '../data/split';
-import { isRecurringTxnId } from '../data/recurrence';
+import { isScheduledTxnId } from '../data/recurrence';
 
 interface Props {
   month: string;
@@ -157,7 +157,7 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
 
       {rows && rows.length > 0 && (
         <div className="list-summary">
-          <span>{rows.length} transactions</span>
+          <span>{rows.length === 1 ? '1 transaction' : `${rows.length} transactions`}</span>
           <span>
             Spent <strong>{money(totals.out)}</strong>
           </span>
@@ -206,7 +206,7 @@ export function TransactionList({ month, version, categories, onEdit, onDelete, 
                       <span className="txn-name">{t.name}</span>
                       <span className="txn-meta">
                         {catName.get(t.categoryId) ?? 'Unknown'} · {PAYMENT_METHOD_LABELS[t.paymentMethod]}
-                        {isRecurringTxnId(t.id) && (
+                        {isScheduledTxnId(t.id) && (
                           <span title="Recurring" role="img" aria-label="Recurring">
                             ↻
                           </span>

@@ -1,7 +1,7 @@
 // End-to-end sync tests: two simulated devices against an in-memory fake of the GitHub API.
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RecurringInput, Split, TransactionInput } from '../types';
+import type { EmiInput, RecurringInput, Split, TransactionInput } from '../types';
 
 
 // ---------- fake GitHub ----------
@@ -1000,5 +1000,141 @@ describe('syncing settlements, goals and saving settings', () => {
     await a.sync.syncNow();
     await same();
     expect(gh.files()['settings.json']).toContain('savingsTarget');
+  });
+});
+
+describe('credit card EMIs', () => {
+  const emi = (over: Partial<EmiInput> = {}): EmiInput => ({
+    name: 'Phone', principal: 10000000, rateType: 'reducing', annualRate: 12, months: 12, gstRate: 18, fee: 19900,
+    firstDate: '2026-12-05', categoryId: 'exp-shopping', necessity: 'want', ...over,
+  });
+  beforeEach(() => at('2026-12-22'));
+
+  it('reducing rate: matches the standard EMI formula, and GST follows the falling interest', async () => {
+    const { emiSchedule } = await import('./emi');
+    const s = emiSchedule(emi());
+    expect(s.emi).toBe(888488); // 8,884.88 on 1,00,000 at 12% for 12 months
+    expect(s.instalments[0]).toMatchObject({ interest: 100000, gst: 18000, principal: 788488, total: 906488 });
+    expect(s.instalments[11].total).toBeLessThan(s.instalments[0].total);
+    expect(Math.abs(s.interest - 661855)).toBeLessThan(10);
+    expect(s).toMatchObject({ feeGst: 3582, reducingEquivalent: null });
+    expect(s.extra).toBe(s.interest + s.interestGst + 19900 + 3582);
+  });
+
+  it('flat rate: same interest every month, and shows the reducing rate it really is', async () => {
+    const { emiSchedule } = await import('./emi');
+    const s = emiSchedule(emi({ rateType: 'flat', fee: 0, gstRate: 0 }));
+    expect(s).toMatchObject({ emi: 933333, interest: 1200000, total: 11200000 });
+    expect(new Set(s.instalments.map((x) => x.interest))).toEqual(new Set([100000]));
+    expect(s.reducingEquivalent).toBeCloseTo(21.46, 1);
+    expect(emiSchedule(emi({ fee: 0, gstRate: 0 })).effectiveRate).toBeCloseTo(12, 1);
+  });
+
+  it('no-cost: EMIs add up to the price, but GST on the hidden interest is still paid', async () => {
+    const { emiSchedule } = await import('./emi');
+    const s = emiSchedule(emi({ rateType: 'no_cost', annualRate: 15, months: 6, principal: 6000000, fee: 0 }));
+    expect(s.emi).toBe(1000000);
+    expect(s.loan + s.interest).toBe(6000000);
+    expect(s.interest).toBeGreaterThan(0);
+    expect(s.extra).toBe(s.interestGst);
+  });
+
+  it('always adds up to the paisa, for awkward amounts, rates and lengths', async () => {
+    const { emiSchedule } = await import('./emi');
+    for (const rateType of ['reducing', 'flat', 'no_cost'] as const)
+      for (const principal of [12000, 12345, 99999, 1234567, 7990000])
+        for (const annualRate of [0, 0.5, 15.99, 42, 100])
+          for (const months of [1, 3, 7, 24, 120]) {
+            const s = emiSchedule(emi({ rateType, principal, annualRate, months }));
+            const label = [rateType, principal, annualRate, months].join();
+            expect(s.instalments.reduce((a, x) => a + x.principal, 0), label).toBe(s.loan);
+            expect(s.instalments.at(-1)!.balance, label).toBe(0);
+            expect(s.instalments.every((x) => x.principal >= 0 && x.interest >= 0), label).toBe(true);
+            if (rateType === 'no_cost') expect(s.loan + s.interest, label).toBe(principal);
+            if (rateType === 'flat') expect(s.interest, label).toBe(Math.round((principal * annualRate * months) / 1200));
+          }
+  });
+
+  it('adds one entry per month plus the fee, and counts the next one as due', async () => {
+    const a = await newDevice();
+    const { posted } = await a.store.api.saveEmi(null, emi({ firstDate: '2026-12-22', months: 3 }));
+    expect(posted.map((t) => [t.name, t.date, t.paymentMethod])).toEqual([
+      ['Phone EMI processing fee', '2026-12-22', 'credit_card'],
+      ['Phone EMI 1/3', '2026-12-22', 'credit_card'],
+    ]);
+    expect(posted[0].amount).toBe(23482);
+    expect(posted[1].notes).toMatch(/Principal .* \+ interest .* \+ GST/);
+    expect(await a.store.postDue()).toHaveLength(0);
+    expect((await a.store.api.upcoming(40)).map((u) => u.date)).toEqual(['2027-01-22']);
+    at('2027-01-10');
+    expect((await a.store.api.summary('2027-01')).stillDue).toBe((await a.store.api.upcoming(15))[0].rule.amount);
+    at('2027-06-01');
+    expect((await a.store.postDue()).map((t) => t.date)).toEqual(['2027-01-22', '2027-02-22']);
+    expect((await a.store.api.emis())[0]).toMatchObject({ paidCount: 3, next: null, outstanding: 0, remaining: 0 });
+    expect(await a.store.api.suggestions()).toEqual([]);
+  });
+
+  it('a running EMI adds nothing old unless asked, and knows where it stands', async () => {
+    const a = await newDevice();
+    expect((await a.store.api.saveEmi(null, emi({ firstDate: '2026-09-05' }))).posted).toHaveLength(0);
+    expect((await a.store.api.emis())[0]).toMatchObject({ paidCount: 4, next: { n: 5, date: '2027-01-05' } });
+    expect((await a.store.api.saveEmi(null, emi({ name: 'TV', firstDate: '2026-09-05' }), true)).posted).toHaveLength(5);
+  });
+
+  it('edits change only later EMIs; closing early stops them, with undo', async () => {
+    const a = await newDevice();
+    const { plan } = await a.store.api.saveEmi(null, emi({ firstDate: '2026-11-05', fee: 0 }), true);
+    const before = (await a.store.api.transactions({})).map((t) => t.amount);
+    await a.store.api.saveEmi(plan.id, emi({ firstDate: '2026-11-05', fee: 0, annualRate: 18 }));
+    expect((await a.store.api.transactions({})).map((t) => t.amount)).toEqual(before);
+    await expect(a.store.api.closeEmi(plan.id, '2026-12-01', null)).rejects.toThrow(/already been added/);
+    const undo = await a.store.api.closeEmi(plan.id, '2026-12-22', 8500000);
+    expect((await a.store.api.transactions({}))[0]).toMatchObject({ name: 'Phone EMI closed early', amount: 8500000 });
+    at('2027-02-10');
+    expect(await a.store.postDue()).toHaveLength(0);
+    await undo();
+    expect((await a.store.postDue()).map((t) => t.date)).toEqual(['2027-01-05', '2027-02-05']);
+    expect((await a.store.api.transactions({})).some((t) => /closed/.test(t.name))).toBe(false);
+    await a.store.api.deleteEmi(plan.id);
+    at('2027-05-10');
+    expect(await a.store.postDue()).toHaveLength(0);
+  });
+
+  it('two devices adding the same EMI end up with one, and an edited or deleted one stays that way', async () => {
+    const a = await newDevice();
+    await a.sync.connect('me/ledger-data', 'tok');
+    expect(gh.files()['emis.json']).toBeUndefined();
+    await a.store.api.saveEmi(null, emi({ firstDate: '2027-01-05', fee: 0 }));
+    await a.sync.syncNow();
+    const b = await newDevice();
+    await b.sync.connect('me/ledger-data', 'tok');
+    expect(await b.store.api.emis()).toEqual(await a.store.api.emis());
+    at('2027-01-06');
+    const [mine] = await a.store.postDue();
+    await a.store.api.updateTransaction(mine.id, { ...mine, amount: 950000 });
+    at('2027-01-07');
+    await b.store.postDue();
+    for (const d of [a, b, a]) await d.sync.syncNow();
+    for (const d of [a, b]) expect((await d.store.api.transactions({})).map((t) => t.amount)).toEqual([950000]);
+    await b.store.api.deleteTransaction(mine.id);
+    for (const d of [b, a]) await d.sync.syncNow();
+    at('2027-12-01'); // long past the usual clean-up of deletion markers
+    for (const d of [a, b]) {
+      await d.store.postDue();
+      await d.sync.syncNow();
+      expect((await d.store.api.transactions({ month: '2027-01' }))).toHaveLength(0);
+    }
+  });
+
+  it('rejects bad details without saving, and deleting a category moves its EMIs', async () => {
+    const a = await newDevice();
+    const { saveEmi, emis, deleteCategory } = a.store.api;
+    for (const bad of [{ months: 0 }, { months: 1.5 }, { annualRate: NaN }, { principal: 0 }, { principal: 1199 }, { firstDate: '2026-02-30' }, { categoryId: 'inc-salary' }, { name: ' ' }])
+      await expect(saveEmi(null, emi(bad))).rejects.toThrow();
+    expect(await emis()).toEqual([]);
+    await saveEmi(null, emi({ firstDate: '2027-01-05' }));
+    await expect(deleteCategory('exp-shopping')).rejects.toThrow(/in use/);
+    await deleteCategory('exp-shopping', 'exp-other');
+    expect((await emis())[0].categoryId).toBe('exp-other');
   });
 });

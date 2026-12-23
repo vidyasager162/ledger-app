@@ -719,3 +719,30 @@ code { font: 0.9em ui-monospace, monospace; background: var(--surface-2); paddin
 @media (prefers-color-scheme: light) { .pill { --need-text: #1b5fb0; --want-text: #b04710; } }
 @media (prefers-color-scheme: dark) { .segmented { --seg-on: rgba(255, 255, 255, 0.17); } }
 @media (prefers-reduced-motion: reduce) { .modal { animation: none; } }
+
+/* ---------- EMIs ---------- */
+.txn-list + .emi-card { margin-top: 16px; }
+.emi-card + .rec-note { margin-top: 12px; }
+.emi-total { margin: 0 0 10px; }
+.emi-total strong { color: var(--text); }
+.emi-foot { display: flex; justify-content: space-between; gap: 12px; margin-top: 6px; }
+.emi-foot > :last-child { flex-shrink: 0; }
+.emi-done .goal-main { opacity: 0.7; }
+.emi-line { margin: 0; }
+.emi-figures strong { font-size: 18px; }
+.emi-monthly { font-size: 22px; font-weight: 700; }
+.emi-monthly .small { font-weight: 400; font-size: 13px; }
+.emi-preview { display: flex; flex-direction: column; gap: 6px; margin: 0; }
+.emi-extra { display: block; }
+.emi-sum td { font-weight: 600; }
+.emi-sum .muted { font-weight: 400; }
+.segmented.three { grid-template-columns: repeat(3, 1fr); }
+.emi-scroll { overflow-x: auto; }
+.emi-schedule { font-size: 13px; }
+.emi-schedule th { text-align: left; font-weight: 500; color: var(--text-2); padding: 4px 0; }
+.emi-schedule th.num { text-align: right; padding-left: 8px; }
+.emi-schedule td { white-space: nowrap; }
+.emi-schedule td.num { padding-left: 8px; }
+.emi-schedule .paid td { color: var(--text-2); }
+.emi-schedule .skipped td { color: var(--text-2); text-decoration: line-through; }
+@media (max-width: 360px) { .row-2.keep, .row-2.emi-figures { grid-template-columns: 1fr 1fr; } }

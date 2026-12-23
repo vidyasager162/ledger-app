@@ -41,11 +41,11 @@ const TABS: { id: Tab; label: string; short: string }[] = [
   { id: 'categories', label: 'Budgets & settings', short: 'Settings' },
 ];
 
-/** Shows your share: "Rent (₹22,000)", or "3 recurring: Rent, Netflix, SIP". */
+/** Shows your share: "Rent (₹22,000)", or "3 entries: Rent, Netflix, SIP". */
 function describePosted(posted: Transaction[]) {
   if (posted.length === 1) return `${posted[0].name} (${money(myShare(posted[0]))})`;
-  const names = [...new Set(posted.map((t) => t.name))];
-  return `${posted.length} recurring: ${names.slice(0, 3).join(', ')}${names.length > 3 ? '…' : ''}`;
+  const names = [...new Set(posted.map((t) => t.name.replace(/ \d+\/\d+$/, '')))]; // "Phone EMI 3/12" → "Phone EMI"
+  return `${posted.length} entries: ${names.slice(0, 3).join(', ')}${names.length > 3 ? '…' : ''}`;
 }
 
 export function App() {
@@ -147,6 +147,10 @@ export function App() {
     });
   };
 
+  /** After saving a recurring item or EMI, which may have added entries straight away. */
+  const savedOnSchedule = (name: string, isNew: boolean, posted: Transaction[]) =>
+    setToast({ text: posted.length ? `Saved. Added ${describePosted(posted)}` : `${isNew ? 'Added' : 'Updated'} “${name}”` });
+
   const onDeleted = async (t: Transaction) => {
     await api.deleteTransaction(t.id);
     setToast({
@@ -242,7 +246,7 @@ export function App() {
           />
         )}
         {tab === 'recurring' && (
-          <RecurringView version={version} categories={categories} onEdit={setEditingRule} onAdd={add} />
+          <RecurringView version={version} categories={categories} onEdit={setEditingRule} onAdd={add} notify={setToast} onEmiSaved={savedOnSchedule} />
         )}
         {tab === 'networth' && (
           <NetWorthView
@@ -316,11 +320,7 @@ export function App() {
           initial={editingRule === 'new' ? null : editingRule}
           categories={categories}
           onClose={() => setEditingRule(null)}
-          onSaved={(name, isNew, posted) =>
-            setToast({
-              text: posted.length ? `Saved. Added ${describePosted(posted)}` : `${isNew ? 'Added' : 'Updated'} “${name}”`,
-            })
-          }
+          onSaved={savedOnSchedule}
           onDelete={async (r) => {
             setEditingRule(null);
             await api.deleteRecurring(r.id);

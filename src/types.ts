@@ -122,6 +122,76 @@ export interface CategoryTombstone {
   updatedAt: string;
 }
 export type StoredTxn = Transaction | TxnTombstone;
+export const EMI_RATE_TYPES = ['reducing', 'flat', 'no_cost'] as const;
+export type EmiRateType = (typeof EMI_RATE_TYPES)[number];
+
+/** A credit card purchase paid in monthly instalments. The schedule is worked out from these terms, never stored. */
+export interface EmiPlan {
+  id: string;
+  name: string;
+  /** The amount turned into EMIs (for no-cost: the price you pay). Minor units. */
+  principal: number;
+  rateType: EmiRateType;
+  /** Percent a year. */
+  annualRate: number;
+  months: number;
+  /** Percent, charged on interest and on the processing fee. */
+  gstRate: number;
+  /** One-time processing fee before GST, in minor units. Added with the first EMI. */
+  fee: number;
+  firstDate: string;
+  categoryId: string;
+  necessity: Necessity | null;
+  /** Nothing dated before this is ever added automatically. */
+  postFrom: string;
+  /** Closed early on this day; no EMIs are added after it. */
+  closedOn: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+export type EmiInput = Omit<EmiPlan, 'id' | 'postFrom' | 'closedOn' | 'createdAt' | 'updatedAt'>;
+export type StoredEmi = EmiPlan | CategoryTombstone;
+
+export interface Instalment {
+  /** 1-based. */
+  n: number;
+  date: string;
+  principal: number;
+  interest: number;
+  gst: number;
+  total: number;
+  /** Principal still owed after this one. */
+  balance: number;
+}
+export interface EmiSchedule {
+  /** Principal + interest per month, before GST. */
+  emi: number;
+  /** What the bank lends: less than the price for no-cost EMIs. */
+  loan: number;
+  instalments: Instalment[];
+  interest: number;
+  interestGst: number;
+  fee: number;
+  feeGst: number;
+  /** Everything you pay, including GST and the fee. */
+  total: number;
+  /** `total` minus the purchase amount. */
+  extra: number;
+  /** All costs included, as a reducing rate in percent a year. */
+  effectiveRate: number;
+  /** For flat rates: the reducing rate that charges the same interest. */
+  reducingEquivalent: number | null;
+}
+export interface EmiItem extends EmiPlan {
+  schedule: EmiSchedule;
+  paidCount: number;
+  next: Instalment | null;
+  /** Principal still owed. */
+  outstanding: number;
+  /** Total of the EMIs still to come, with interest and GST. */
+  remaining: number;
+}
+
 export type StoredCategory = Category | CategoryTombstone;
 export type StoredRule = RecurringRule | CategoryTombstone;
 

@@ -14,7 +14,8 @@ import {
 import { api, type Suggestion } from '../api';
 import { SHEET_OPENED } from './Sheet';
 import { SplitEditor, fromDraft, toDraft } from './SplitEditor';
-import { describeSchedule, isRecurringTxnId } from '../data/recurrence';
+import { describeSchedule, isScheduledTxnId } from '../data/recurrence';
+import { isEmiTxnId } from '../data/emi';
 import { money, parseAmount, todayISO } from '../format';
 
 interface Props {
@@ -304,8 +305,8 @@ export function TransactionForm({ initial, preset, categories, onClose, onSaved,
         )}
 
         {initial ? (
-          isRecurringTxnId(initial.id) && (
-            <p className="muted small rec-hint">↻ Part of a recurring transaction. Changes here affect only this entry.</p>
+          isScheduledTxnId(initial.id) && (
+            <p className="muted small rec-hint">↻ Part of {isEmiTxnId(initial.id) ? 'an EMI plan' : 'a recurring transaction'}. Changes here affect only this entry.</p>
           )
         ) : (
           <label className="field">

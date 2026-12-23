@@ -8,6 +8,7 @@
 //   settlements.json          payments between you and people you share with
 //   goals.json                savings goals
 //   contributions.json        money added to those goals
+//   emis.json                 credit card EMI plans (only once there is one)
 //   transactions/2026-12.json  one file per month, one transaction per line
 //
 // Merging is per record, "last write wins" on updatedAt. Deletions are kept as small
@@ -15,11 +16,13 @@
 
 import {
   ACCOUNT_KINDS,
+  EMI_RATE_TYPES,
   FREQUENCIES,
   type StoredAccount,
   type StoredBalance,
   type StoredCategory,
   type StoredContribution,
+  type StoredEmi,
   type StoredGoal,
   type StoredRule,
   type StoredSettings,
@@ -28,7 +31,7 @@ import {
 } from '../types';
 import { balanceId } from './networth';
 import { parseSplit } from './split';
-import { isRealDate, isRecurringTxnId } from './recurrence';
+import { isRealDate, isScheduledTxnId } from './recurrence';
 import type { LedgerData } from './store';
 
 export const CATEGORIES_PATH = 'categories.json';
@@ -42,6 +45,7 @@ const MONTH_PATH_RE = /^transactions\/(\d{4}-\d{2})\.json$/;
 export const SETTLEMENTS_PATH = 'settlements.json';
 export const GOALS_PATH = 'goals.json';
 export const CONTRIBUTIONS_PATH = 'contributions.json';
+export const EMIS_PATH = 'emis.json';
 const FIXED_PATHS = [
   CATEGORIES_PATH,
   SETTINGS_PATH,
@@ -51,6 +55,7 @@ const FIXED_PATHS = [
   SETTLEMENTS_PATH,
   GOALS_PATH,
   CONTRIBUTIONS_PATH,
+  EMIS_PATH,
 ];
 export const isLedgerPath = (p: string) => FIXED_PATHS.includes(p) || MONTH_PATH_RE.test(p);
 
@@ -139,6 +144,27 @@ function contributionLine(c: StoredContribution) {
   return JSON.stringify({ id: c.id, goalId: c.goalId, date: c.date, amount: c.amount, updatedAt: c.updatedAt });
 }
 
+function emiLine(e: StoredEmi) {
+  if ('deleted' in e) return JSON.stringify({ id: e.id, deleted: true, updatedAt: e.updatedAt });
+  return JSON.stringify({
+    id: e.id,
+    name: e.name,
+    principal: e.principal,
+    rateType: e.rateType,
+    annualRate: e.annualRate,
+    months: e.months,
+    gstRate: e.gstRate,
+    fee: e.fee,
+    firstDate: e.firstDate,
+    categoryId: e.categoryId,
+    necessity: e.necessity,
+    postFrom: e.postFrom,
+    closedOn: e.closedOn,
+    createdAt: e.createdAt,
+    updatedAt: e.updatedAt,
+  });
+}
+
 const listBlock = (lines: string[]) => (lines.length ? `[\n    ${lines.join(',\n    ')}\n  ]` : '[]');
 
 function serializeMonth(month: string, records: StoredTxn[]) {
@@ -190,6 +216,7 @@ export function buildFiles(data: LedgerData, existingPaths: string[] = []): Map<
     files.set(GOALS_PATH, serializeList('goals', data.goals.values(), goalLine));
   if (data.contributions.size || existingPaths.includes(CONTRIBUTIONS_PATH))
     files.set(CONTRIBUTIONS_PATH, serializeList('contributions', data.contributions.values(), contributionLine));
+  if (data.emis.size || existingPaths.includes(EMIS_PATH)) files.set(EMIS_PATH, serializeList('emis', data.emis.values(), emiLine));
   const byMonth = new Map<string, StoredTxn[]>();
   for (const p of existingPaths) {
     const m = p.match(MONTH_PATH_RE);
@@ -215,6 +242,7 @@ export type ParsedFile =
   | { kind: 'settlements'; records: StoredSettlement[] }
   | { kind: 'goals'; records: StoredGoal[] }
   | { kind: 'contributions'; records: StoredContribution[] }
+  | { kind: 'emis'; records: StoredEmi[] }
   | { kind: 'settings'; settings: StoredSettings };
 
 const str = (v: unknown): v is string => typeof v === 'string';
@@ -323,6 +351,32 @@ function validContribution(r: any): StoredContribution | null {
   return { id: r.id, goalId: r.goalId, amount: r.amount, date: r.date, updatedAt: r.updatedAt };
 }
 
+function validEmi(r: any): StoredEmi | null {
+  if (!r || !str(r.id) || !str(r.updatedAt)) return null;
+  if (r.deleted === true) return { id: r.id, deleted: true, updatedAt: r.updatedAt };
+  const percent = (v: unknown): v is number => typeof v === 'number' && v >= 0 && v <= 100;
+  if (!str(r.name) || !positive(r.principal) || !EMI_RATE_TYPES.includes(r.rateType) || !percent(r.annualRate)) return null;
+  if (!positive(r.months) || r.months > 120 || !str(r.firstDate) || !isRealDate(r.firstDate) || !str(r.categoryId)) return null;
+  return {
+    id: r.id,
+    name: r.name,
+    principal: r.principal,
+    rateType: r.rateType,
+    annualRate: r.annualRate,
+    months: r.months,
+    gstRate: percent(r.gstRate) ? r.gstRate : 18,
+    fee: positive(r.fee) ? r.fee : 0,
+    firstDate: r.firstDate,
+    categoryId: r.categoryId,
+    necessity: r.necessity === 'need' || r.necessity === 'want' ? r.necessity : null,
+    // Without a valid start, add nothing old.
+    postFrom: str(r.postFrom) && isRealDate(r.postFrom) ? r.postFrom : r.updatedAt.slice(0, 10),
+    closedOn: str(r.closedOn) && isRealDate(r.closedOn) ? r.closedOn : null,
+    createdAt: str(r.createdAt) ? r.createdAt : r.updatedAt,
+    updatedAt: r.updatedAt,
+  };
+}
+
 /** Returns null if the file can't be understood; the caller must then leave it untouched. */
 export function parseFile(path: string, text: string): ParsedFile | null {
   let json: any;
@@ -358,6 +412,10 @@ export function parseFile(path: string, text: string): ParsedFile | null {
   if (path === CONTRIBUTIONS_PATH) {
     if (!Array.isArray(json?.contributions)) return null;
     return { kind: 'contributions', records: json.contributions.map(validContribution).filter(Boolean) };
+  }
+  if (path === EMIS_PATH) {
+    if (!Array.isArray(json?.emis)) return null;
+    return { kind: 'emis', records: json.emis.map(validEmi).filter(Boolean) };
   }
   if (path === SETTINGS_PATH) {
     if (!str(json?.currency) || !str(json?.updatedAt)) return null;
@@ -418,10 +476,11 @@ export function pruneTombstones(data: LedgerData, now = Date.now()): boolean {
     data.settlements,
     data.goals,
     data.contributions,
+    data.emis,
   ] as Map<string, { deleted?: true; updatedAt: string }>[]) {
     for (const [id, r] of map) {
-      // A deleted recurring entry keeps its tombstone for good: it's what stops the rule re-adding it.
-      if (isRecurringTxnId(id)) continue;
+      // A deleted recurring entry or EMI keeps its tombstone for good: it's what stops it being re-added.
+      if (isScheduledTxnId(id)) continue;
       if (r.deleted && now - Date.parse(r.updatedAt) > TOMBSTONE_TTL_MS) {
         map.delete(id);
         changed = true;
@@ -445,6 +504,7 @@ The app keeps its own copy on each device and commits here whenever something ch
 - \`balances.json\`: the balances you recorded for those accounts, one per account per day
 - \`settlements.json\`: payments between you and people you share with (\`in\` = they paid you)
 - \`goals.json\`, \`contributions.json\`: savings goals and the money added to them
+- \`emis.json\`: credit card EMI plans; each instalment is a transaction whose id starts with \`emi:\`
 - \`transactions/YYYY-MM.json\`: one file per month, one transaction per line
 
 ## Conventions

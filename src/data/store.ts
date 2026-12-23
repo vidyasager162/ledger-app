@@ -3,6 +3,7 @@
 
 import {
   ACCOUNT_KINDS,
+  EMI_RATE_TYPES,
   FREQUENCIES,
   PAYMENT_METHODS,
   type Account,
@@ -12,6 +13,9 @@ import {
   type CategoryInput,
   type CategorySpend,
   type Contribution,
+  type EmiInput,
+  type EmiItem,
+  type EmiPlan,
   type Frequency,
   type Goal,
   type GoalInput,
@@ -31,6 +35,7 @@ import {
   type StoredBalance,
   type StoredCategory,
   type StoredContribution,
+  type StoredEmi,
   type StoredGoal,
   type StoredRule,
   type StoredSettings,
@@ -42,12 +47,13 @@ import {
 } from '../types';
 import { idbGet, idbSet } from './idb';
 import { myShare, normalizeSplit, othersShare, personLabel } from './split';
-import { shiftMonth, todayISO } from '../format';
+import { money, shiftMonth, todayISO } from '../format';
 import { balanceId, computeNetWorth } from './networth';
 import { isSaving } from './budget';
 import { computePeople } from './people';
 import { goalProgress, goalTxnId } from './goals';
-import { addDays, isRealDate, isRecurringTxnId, occurrenceId, occurrences } from './recurrence';
+import { emiProgress, emiSchedule, emiTxnId, isEmiTxnId } from './emi';
+import { addDays, isRealDate, isScheduledTxnId, occurrenceId, occurrences } from './recurrence';
 
 export interface LedgerData {
   transactions: Map<string, StoredTxn>;
@@ -58,6 +64,7 @@ export interface LedgerData {
   settlements: Map<string, StoredSettlement>;
   goals: Map<string, StoredGoal>;
   contributions: Map<string, StoredContribution>;
+  emis: Map<string, StoredEmi>;
   settings: StoredSettings;
 }
 
@@ -74,6 +81,8 @@ interface PersistedData {
   settlements?: StoredSettlement[];
   goals?: StoredGoal[];
   contributions?: StoredContribution[];
+  /** Absent in data saved before EMIs existed. */
+  emis?: StoredEmi[];
   settings: StoredSettings;
 }
 
@@ -132,6 +141,7 @@ function freshData(): LedgerData {
     settlements: new Map(),
     goals: new Map(),
     contributions: new Map(),
+    emis: new Map(),
     settings: { currency: 'INR', updatedAt: EPOCH },
   };
 }
@@ -148,6 +158,7 @@ export async function initStore() {
         settlements: new Map((saved.settlements ?? []).map((s) => [s.id, s])),
         goals: new Map((saved.goals ?? []).map((g) => [g.id, g])),
         contributions: new Map((saved.contributions ?? []).map((c) => [c.id, c])),
+        emis: new Map((saved.emis ?? []).map((e) => [e.id, e])),
         settings: saved.settings,
       }
     : freshData();
@@ -172,6 +183,7 @@ async function persist() {
     settlements: [...data.settlements.values()],
     goals: [...data.goals.values()],
     contributions: [...data.contributions.values()],
+    emis: [...data.emis.values()],
     settings: data.settings,
   };
   await idbSet('data', out);
@@ -213,6 +225,7 @@ const liveBalances = () => [...data.balances.values()].filter((b): b is Balance 
 const liveSettlements = () => [...data.settlements.values()].filter((s): s is Settlement => !('deleted' in s));
 const liveGoals = () => [...data.goals.values()].filter((g): g is Goal => !('deleted' in g));
 const liveContributions = () => [...data.contributions.values()].filter((c): c is Contribution => !('deleted' in c));
+const liveEmis = () => [...data.emis.values()].filter((e): e is EmiPlan => !('deleted' in e));
 const savingIds = () => new Set(liveCats().filter(isSaving).map((c) => c.id));
 
 function checkPastDate(date: string) {
@@ -316,20 +329,23 @@ export function previewNext(
  * version of a rule beats an older one). Any edit or delete a person makes is therefore always newer,
  * even when another device adds the same entry days later.
  */
-const autoStamp = (rule: RecurringRule) => new Date(Math.floor(Date.parse(rule.updatedAt) / 1000)).toISOString();
+const autoStamp = (rule: { updatedAt: string }) => new Date(Math.floor(Date.parse(rule.updatedAt) / 1000)).toISOString();
+
+/** A category may have been deleted on another device; fall back to "Other" if it still exists. */
+function usableCategory(id: string, type: TxnType) {
+  const cat = data.categories.get(id);
+  const other = type === 'debit' ? 'exp-other' : 'inc-other';
+  const fallback = data.categories.get(other);
+  return (!cat || !isLiveCat(cat)) && fallback && isLiveCat(fallback) ? other : id;
+}
 
 function buildEntry(r: RecurringRule, date: string): Transaction {
-  const cat = data.categories.get(r.categoryId);
-  // The category may have been deleted on another device; fall back to "Other" if it still exists.
-  const other = r.type === 'debit' ? 'exp-other' : 'inc-other';
-  const fallback = data.categories.get(other);
-  const categoryId = (!cat || !isLiveCat(cat)) && fallback && isLiveCat(fallback) ? other : r.categoryId;
   return {
     id: occurrenceId(r.id, date, r.frequency),
     name: r.name,
     amount: r.amount,
     type: r.type,
-    categoryId,
+    categoryId: usableCategory(r.categoryId, r.type),
     date,
     paymentMethod: r.paymentMethod,
     necessity: r.necessity,
@@ -357,9 +373,83 @@ function addDue(rules: RecurringRule[]): Transaction[] {
   return posted;
 }
 
-/** Add every recurring entry that is due and not yet added. Returns the new entries. */
+// ---------- EMIs ----------
+
+function validateEmi(b: EmiInput): EmiInput {
+  const name = (b.name ?? '').trim();
+  if (!name) throw new Error('Say what you bought');
+  if (name.length > 60) throw new Error('Name is too long');
+  if (!Number.isInteger(b.principal) || b.principal <= 0) throw new Error('Enter the amount turned into EMIs');
+  if (!EMI_RATE_TYPES.includes(b.rateType)) throw new Error('Pick how interest is charged');
+  if (!(b.annualRate >= 0 && b.annualRate <= 100)) throw new Error('Enter an interest rate between 0 and 100');
+  if (!Number.isInteger(b.months) || b.months < 1 || b.months > 120) throw new Error('Enter between 1 and 120 months');
+  if (!(b.gstRate >= 0 && b.gstRate <= 100)) throw new Error('Enter a GST rate between 0 and 100');
+  if (!Number.isInteger(b.fee) || b.fee < 0) throw new Error('Check the processing fee');
+  if (!isRealDate(b.firstDate) || b.firstDate < '2000-01-01') throw new Error('Pick the date of the first EMI');
+  const cat = data.categories.get(b.categoryId);
+  if (!cat || !isLiveCat(cat) || cat.kind !== 'expense') throw new Error('Pick a category');
+  if (b.principal < b.months * 100) throw new Error('The amount is too small to split into that many EMIs');
+  return {
+    name,
+    principal: b.principal,
+    rateType: b.rateType,
+    annualRate: b.annualRate,
+    months: b.months,
+    gstRate: b.gstRate,
+    fee: b.fee,
+    firstDate: b.firstDate,
+    categoryId: b.categoryId,
+    necessity: b.necessity,
+  };
+}
+
+function emiEntry(p: EmiPlan, id: string, name: string, amount: number, date: string, notes: string): Transaction {
+  return {
+    id,
+    name,
+    amount,
+    type: 'debit',
+    categoryId: usableCategory(p.categoryId, 'debit'),
+    date,
+    paymentMethod: 'credit_card',
+    necessity: p.necessity,
+    notes,
+    tags: ['emi'],
+    createdAt: `${date}T00:00:00.000Z`,
+    updatedAt: autoStamp(p),
+  };
+}
+
+/** The plan's entries dated from `from` to `to` that haven't been added (or deleted) yet. */
+function pendingEmi(p: EmiPlan, from: string, to: string): Transaction[] {
+  const start = from > p.postFrom ? from : p.postFrom;
+  const end = p.closedOn && p.closedOn < to ? p.closedOn : to;
+  if (start > end) return [];
+  const s = emiSchedule(p);
+  const out: Transaction[] = [];
+  if (s.fee) {
+    const notes = `One-time fee ${money(s.fee)}${s.feeGst ? ` + GST ${money(s.feeGst)}` : ''}`;
+    out.push(emiEntry(p, emiTxnId(p.id, 'fee'), `${p.name} EMI processing fee`, s.fee + s.feeGst, p.firstDate, notes));
+  }
+  for (const x of s.instalments) {
+    const parts = [`Principal ${money(x.principal)}`];
+    if (x.interest) parts.push(`interest ${money(x.interest)}`);
+    if (x.gst) parts.push(`GST ${money(x.gst)}`);
+    out.push(emiEntry(p, emiTxnId(p.id, x.n), `${p.name} EMI ${x.n}/${p.months}`, x.total, x.date, parts.join(' + ')));
+  }
+  return out.filter((t) => t.date >= start && t.date <= end && !data.transactions.has(t.id));
+}
+
+/** Adds due instalments to memory without saving; callers commit. */
+function addDueEmis(plans: EmiPlan[]): Transaction[] {
+  const posted = plans.flatMap((p) => pendingEmi(p, p.postFrom, todayISO()));
+  for (const t of posted) data.transactions.set(t.id, t);
+  return posted;
+}
+
+/** Add every recurring entry and EMI that is due and not yet added. Returns the new entries. */
 export async function postDue(): Promise<Transaction[]> {
-  const posted = addDue(liveRules());
+  const posted = [...addDue(liveRules()), ...addDueEmis(liveEmis())];
   if (posted.length) await commit(true);
   return posted;
 }
@@ -372,6 +462,12 @@ export interface TxnFilters {
   categoryId?: string;
   paymentMethod?: PaymentMethod | '';
   q?: string;
+}
+
+/** Something that will be added on `date`, from a recurring rule or an EMI plan. */
+export interface UpcomingItem {
+  rule: Pick<Transaction, 'id' | 'name' | 'type' | 'amount' | 'split'>;
+  date: string;
 }
 
 export interface Suggestion {
@@ -445,10 +541,12 @@ export const api = {
   },
 
   /** Entries that will be added from tomorrow (or today, if still due) up to `days` ahead, soonest first. */
-  async upcoming(days: number): Promise<{ rule: RecurringRule; date: string }[]> {
+  async upcoming(days: number): Promise<UpcomingItem[]> {
     const today = todayISO();
-    return liveRules()
-      .flatMap((rule) => pendingDates(rule, today, addDays(today, days)).map((date) => ({ rule, date })))
+    const until = addDays(today, days);
+    const rules: UpcomingItem[] = liveRules().flatMap((rule) => pendingDates(rule, today, until).map((date) => ({ rule, date })));
+    const emis: UpcomingItem[] = liveEmis().flatMap((p) => pendingEmi(p, today, until).map((t) => ({ rule: t, date: t.date })));
+    return [...rules, ...emis]
       .sort((a, b) => a.date.localeCompare(b.date) || a.rule.name.localeCompare(b.rule.name));
   },
 
@@ -530,7 +628,7 @@ export const api = {
     const since = addDays(todayISO(), -60);
     const groups = new Map<string, { latest: Transaction; uses: number }>();
     for (const t of liveTxns().sort(byNewest)) {
-      if (t.type !== 'debit' || t.split || t.date < since || t.date > todayISO() || /^(rec|goal):/.test(t.id)) continue;
+      if (t.type !== 'debit' || t.split || t.date < since || t.date > todayISO() || /^(rec|goal|emi):/.test(t.id)) continue;
       const key = `${t.name.toLowerCase()}|${t.amount}`;
       const g = groups.get(key);
       if (g) g.uses++;
@@ -547,6 +645,81 @@ export const api = {
   async repeatToday(t: Transaction): Promise<Transaction> {
     const { name, amount, type, categoryId, paymentMethod, necessity, tags } = t;
     return api.createTransaction({ name, amount, type, categoryId, paymentMethod, necessity, tags, notes: '', date: todayISO() });
+  },
+
+  // ----- EMIs -----
+
+  /** Running plans first, by next date; finished ones after, newest first. */
+  async emis(): Promise<EmiItem[]> {
+    return liveEmis()
+      .map((p) => emiProgress(p, todayISO()))
+      .sort((a, b) => {
+        if (a.next && b.next) return a.next.date.localeCompare(b.next.date) || a.name.localeCompare(b.name);
+        if (a.next || b.next) return a.next ? -1 : 1;
+        return b.firstDate.localeCompare(a.firstDate) || a.name.localeCompare(b.name);
+      });
+  },
+
+  /**
+   * Create (id null) or edit a plan. `backfill` also adds the EMIs between the first date and today.
+   * Editing changes only EMIs that haven't been added yet.
+   */
+  async saveEmi(id: string | null, input: EmiInput, backfill = false): Promise<{ plan: EmiPlan; posted: Transaction[] }> {
+    const v = validateEmi(input);
+    const existing = id ? liveEmis().find((p) => p.id === id) : undefined;
+    if (id && !existing) throw new Error('EMI not found');
+    if (existing?.closedOn) throw new Error('This EMI is closed');
+    const today = todayISO();
+    const ts = nowISO();
+    const posted = existing ? addDueEmis([existing]) : []; // anything already due uses the old details
+    const plan: EmiPlan = existing
+      ? { ...existing, ...v, postFrom: v.firstDate === existing.firstDate ? existing.postFrom : today, updatedAt: ts }
+      : { id: newId(), ...v, postFrom: backfill ? v.firstDate : today, closedOn: null, createdAt: ts, updatedAt: ts };
+    data.emis.set(plan.id, plan);
+    posted.push(...addDueEmis([plan]));
+    await commit(true);
+    return { plan, posted };
+  },
+
+  /**
+   * Stop a plan early. `amount` is what you paid the bank to close it (logged as one entry), or null to
+   * log nothing. Returns a function that reopens it.
+   */
+  async closeEmi(id: string, date: string, amount: number | null): Promise<() => Promise<void>> {
+    const plan = liveEmis().find((p) => p.id === id);
+    if (!plan) throw new Error('EMI not found');
+    if (plan.closedOn) throw new Error('This EMI is already closed');
+    checkPastDate(date);
+    if (amount !== null && (!Number.isInteger(amount) || amount <= 0)) throw new Error('Enter an amount greater than zero');
+    const known = [...data.transactions.values()].filter((t) => isLiveTxn(t) && t.id.startsWith(emiTxnId(id, 'fee').slice(0, -3)));
+    if (known.some((t) => t.date > date)) throw new Error('An EMI has already been added after that date. Pick a later date, or delete that entry first.');
+    addDueEmis([{ ...plan, closedOn: date }]);
+    const ts = nowISO();
+    data.emis.set(id, { ...plan, closedOn: date, updatedAt: ts });
+    const payId = emiTxnId(id, 'close');
+    if (amount !== null) {
+      const t = emiEntry(plan, payId, `${plan.name} EMI closed early`, amount, date, 'Paid to close the EMI early');
+      data.transactions.set(payId, { ...t, createdAt: ts, updatedAt: ts });
+    }
+    await commit(true);
+    return async () => {
+      const now = nowISO();
+      data.emis.set(id, { ...plan, updatedAt: now });
+      if (amount !== null) data.transactions.set(payId, { id: payId, date, deleted: true, updatedAt: now });
+      await commit(true);
+    };
+  },
+
+  /** Stops future EMIs; entries already added stay. Returns a function that puts the plan back. */
+  async deleteEmi(id: string): Promise<() => Promise<void>> {
+    const existing = data.emis.get(id);
+    if (!existing || 'deleted' in existing) return async () => {};
+    data.emis.set(id, { id, deleted: true, updatedAt: nowISO() });
+    await commit(true);
+    return async () => {
+      data.emis.set(id, { ...existing, updatedAt: nowISO() });
+      await commit(true);
+    };
   },
 
   // ----- people -----
@@ -661,6 +834,7 @@ export const api = {
   async suggestions(): Promise<Suggestion[]> {
     const groups = new Map<string, Suggestion & { last: string }>();
     for (const t of liveTxns().sort(byNewest)) {
+      if (isEmiTxnId(t.id)) continue; // "iPhone EMI 3/12" is never typed again
       const key = `${t.type}|${t.name.toLowerCase()}`;
       const g = groups.get(key);
       if (g) g.uses++;
@@ -688,7 +862,7 @@ export const api = {
       .map((c) => ({
         ...c,
         transactionCount: counts.get(c.id) ?? 0,
-        recurringCount: liveRules().filter((r) => r.categoryId === c.id).length,
+        recurringCount: [...liveRules(), ...liveEmis()].filter((r) => r.categoryId === c.id).length,
       }))
       .sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
   },
@@ -704,7 +878,7 @@ export const api = {
     const existing = data.categories.get(id);
     if (!existing || !isLiveCat(existing)) throw new Error('Category not found');
     const v = validateCategory(input, id);
-    if (v.kind !== existing.kind && [...liveTxns(), ...liveRules()].some((t) => t.categoryId === id))
+    if (v.kind !== existing.kind && [...liveTxns(), ...liveRules(), ...liveEmis()].some((t) => t.categoryId === id))
       throw new Error('Cannot change kind of a category that already has transactions');
     const c: Category = { ...existing, ...v, updatedAt: nowISO() };
     delete c.transactionCount;
@@ -721,17 +895,19 @@ export const api = {
     await commit(true);
   },
 
-  /** Delete a category; its transactions and recurring rules move to `reassignTo` (required if any exist). */
+  /** Delete a category; its transactions, recurring rules and EMIs move to `reassignTo` (required if any exist). */
   async deleteCategory(id: string, reassignTo?: string): Promise<void> {
     const used = liveTxns().filter((t) => t.categoryId === id);
     const rules = liveRules().filter((r) => r.categoryId === id);
-    if (used.length || rules.length) {
+    const emis = liveEmis().filter((p) => p.categoryId === id);
+    if (used.length || rules.length || emis.length) {
       const target = reassignTo ? data.categories.get(reassignTo) : undefined;
       if (!target || !isLiveCat(target) || reassignTo === id)
         throw new Error('This category is in use; choose where to move its transactions');
       const ts = nowISO();
       for (const t of used) data.transactions.set(t.id, { ...t, categoryId: target.id, updatedAt: ts });
       for (const r of rules) data.recurring.set(r.id, { ...r, categoryId: target.id, updatedAt: ts });
+      for (const p of emis) data.emis.set(p.id, { ...p, categoryId: target.id, updatedAt: ts });
     }
     data.categories.set(id, { id, deleted: true, updatedAt: nowISO() });
     await commit(true);
@@ -752,21 +928,21 @@ export const api = {
     const days = new Date(y, m, 0).getDate();
     const today = todayISO();
     const isCurrent = today.startsWith(month);
-    /** Your share of recurring debits still to come this month, by category. */
+    /** Your share of recurring debits and EMIs still to come this month, by category. */
     const due = new Map<string, number>();
-    if (isCurrent)
-      for (const r of liveRules()) {
-        if (r.type !== 'debit') continue;
-        const n = pendingDates(r, today, `${month}-${String(days).padStart(2, '0')}`).length;
-        if (n) due.set(r.categoryId, (due.get(r.categoryId) ?? 0) + n * myShare(r));
-      }
+    if (isCurrent) {
+      const monthEnd = `${month}-${String(days).padStart(2, '0')}`;
+      const addTo = (id: string, amount: number) => amount && due.set(id, (due.get(id) ?? 0) + amount);
+      for (const r of liveRules()) if (r.type === 'debit') addTo(r.categoryId, pendingDates(r, today, monthEnd).length * myShare(r));
+      for (const p of liveEmis()) for (const t of pendingEmi(p, today, monthEnd)) addTo(t.categoryId, t.amount);
+    }
 
     const perCategory = (kind: 'expense' | 'income', list: Transaction[]): CategorySpend[] =>
       liveCats()
         .filter((c) => c.kind === kind && !saving.has(c.id))
         .map((c) => {
           const mine = list.filter((t) => t.categoryId === c.id);
-          const fixed = mine.filter((t) => isRecurringTxnId(t.id));
+          const fixed = mine.filter((t) => isScheduledTxnId(t.id));
           return {
             categoryId: c.id,
             name: c.name,
